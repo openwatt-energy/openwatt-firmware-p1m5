@@ -5,10 +5,13 @@
   "ap_ssid_prefix": "SolisEco",
   "salt_string": "CHANGE_ME_SALT",
   "mqtt": {
-    "broker_host": "mqtt.example.com",
+    "broker_host": "mqtt.openwatt.eu",
     "broker_port": 8883,
     "topic_prefix": "P1M5/",
     "publish_interval_ms": 5000
+  },
+  "ota": {
+    "firmware_url": "https://api.openwatt.eu/api/p1m5/firmware"
   },
   "features": {
     "json_api_enabled": true,

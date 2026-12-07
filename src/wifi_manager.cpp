@@ -19,12 +19,38 @@ static int connectAttempts = 0;
 static unsigned long connectStartTime = 0;
 static unsigned long apEnabledStartTime = 0;
 
+// Configure EU (Belgium) WiFi regulatory domain so 2.4 GHz channels 1-13 are
+// actively scanned and connectable (fixes EU/Proximus routers on channels 12-13).
+// Must be called after esp_wifi_init() (triggered by WiFi.mode(...)) and before
+// softAP(), begin(), or scanNetworks().
+static void configureWiFiCountry() {
+  esp_err_t err = esp_wifi_set_country_code("BE", false);
+  if (err != ESP_OK) {
+    SerialConsole::println("WARNING: Failed to set WiFi country code to BE: err=" + String((int)err));
+    return;
+  }
+
+  SerialConsole::println("WiFi country code set to BE (channels 1-13, manual policy)");
+
+  wifi_country_t country = {};
+  if (esp_wifi_get_country(&country) == ESP_OK) {
+    char cc[3] = { country.cc[0], country.cc[1], '\0' };
+    SerialConsole::println(
+      "  WiFi regulatory domain: cc=" + String(cc) +
+      " schan=" + String(country.schan) +
+      " nchan=" + String(country.nchan) +
+      " policy=" + String(country.policy == WIFI_COUNTRY_POLICY_MANUAL ? "manual" : "auto")
+    );
+  }
+}
+
 void WiFiManager::begin(Preferences& prefs, const String& deviceId) {
   SerialConsole::println("Starting WiFi...");
 
   // Configure WiFi for maximum performance
   WiFi.setSleep(false);  // Disable light sleep for stable connection
   WiFi.setAutoReconnect(false);  // We handle reconnect ourselves
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);  // Scan all channels before connecting
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);  // Connect to strongest signal
 
   // Load saved credentials
@@ -43,6 +69,7 @@ void WiFiManager::begin(Preferences& prefs, const String& deviceId) {
     SerialConsole::println("Starting AP+STA mode...");
     SerialConsole::println("  AP SSID: " + apSSID);
     WiFi.mode(WIFI_AP_STA);
+    configureWiFiCountry();
     WiFi.softAP(apSSID.c_str(), NULL);  // Open AP
 
     // Set static IP for AP
@@ -64,6 +91,7 @@ void WiFiManager::begin(Preferences& prefs, const String& deviceId) {
     // No credentials - AP only
     SerialConsole::println("No saved WiFi credentials, starting AP only...");
     WiFi.mode(WIFI_AP);
+    configureWiFiCountry();
     WiFi.softAP(apSSID.c_str(), NULL);  // Open AP
 
     // Set static IP for AP

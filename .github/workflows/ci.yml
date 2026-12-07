@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, 'release/*']
   pull_request:
 
 jobs:
@@ -14,14 +14,54 @@ jobs:
       - name: Build image
         run: docker build -t openwatt-firmware-p1m5 .
 
-      - name: Compile firmware
-        run: docker run --rm -v "$PWD:/workspace" openwatt-firmware-p1m5 pio run
+      - name: Compile firmware (openwatt & soliseco)
+        run: |
+          docker run --rm -v "$PWD:/workspace" openwatt-firmware-p1m5 sh -c '
+            set -e
+            pio run -e openwatt
+            pio run -e soliseco
+            cp .pio/build/soliseco/bootloader.bin /workspace/bootloader.bin
+            cp .pio/build/soliseco/partitions.bin /workspace/partitions.bin
+          '
 
-      - name: Upload firmware artifact
+      - name: Verify binaries
+        run: |
+          set -e
+          MAX_APP_SIZE=1310720
+          for bin in p1m5_v*-ow.bin p1m5_v*-soliseco.bin; do
+            echo "=== Verifying $bin ==="
+            test -f "$bin"
+            SIZE=$(stat -c%s "$bin")
+            echo "Size: $SIZE / $MAX_APP_SIZE bytes"
+            if [ "$SIZE" -gt "$MAX_APP_SIZE" ]; then
+              echo "::error::$bin ($SIZE bytes) exceeds default.csv app partition limit ($MAX_APP_SIZE bytes)!"
+              exit 1
+            fi
+            if strings "$bin" | grep -q "api.example.com"; then
+              echo "::error::$bin still references api.example.com!"
+              exit 1
+            fi
+            if ! strings "$bin" | grep -q "https://api.openwatt.eu/api/p1m5/firmware"; then
+              echo "::error::$bin missing expected OTA URL (https://api.openwatt.eu/api/p1m5/firmware)!"
+              exit 1
+            fi
+            if strings "$bin" | grep -q "mqtt.example.com"; then
+              echo "::error::$bin still references mqtt.example.com!"
+              exit 1
+            fi
+            if ! strings "$bin" | grep -q "mqtt.openwatt.eu"; then
+              echo "::error::$bin missing expected MQTT broker (mqtt.openwatt.eu)!"
+              exit 1
+            fi
+          done
+          echo "All CI binary checks passed."
+
+      - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: p1m5-firmware
           path: |
-            .pio/build/openwatt/firmware.bin
-            .pio/build/openwatt/bootloader.bin
-            .pio/build/openwatt/partitions.bin
+            p1m5_v*-ow.bin
+            p1m5_v*-soliseco.bin
+            bootloader.bin
+            partitions.bin
