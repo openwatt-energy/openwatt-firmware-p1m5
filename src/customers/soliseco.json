@@ -10,6 +10,9 @@
     "topic_prefix": "P1M5/",
     "publish_interval_ms": 5000
   },
+  "ota": {
+    "firmware_url": "https://api.openwatt.eu/ota"
+  },
   "features": {
     "json_api_enabled": true,
     "mqtt_settings_ui": false
