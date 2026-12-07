@@ -11,7 +11,7 @@
     "publish_interval_ms": 5000
   },
   "ota": {
-    "firmware_url": "https://api.openwatt.eu/ota"
+    "firmware_url": "https://api.openwatt.eu/api/p1m5/firmware"
   },
   "features": {
     "json_api_enabled": true,

@@ -122,7 +122,7 @@ The refactors (deduplication, `startSoftAP`, precedence fix) are merged.
 ## 4. Build Verification (per-variant)
 
 - 🔴 **Verify OTA URL**: `strings <binary> | grep "api\."` — must show
-  `https://api.openwatt.eu/ota` (not `api.example.com`).
+  `https://api.openwatt.eu/api/p1m5/firmware` (not `api.example.com`).
 - 🔴 **Verify MQTT broker**: `strings <binary> | grep "mqtt\."` —
   must show the correct production broker host.
 - 🔴 **Verify MQTT salt injected**: `strings <binary> | grep "CHANGE_ME_SALT"` —

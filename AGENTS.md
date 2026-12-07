@@ -33,13 +33,13 @@ Each customer has a JSON file in `src/customers/`:
   "ap_ssid_prefix": "OpenWatt",
   "salt_string": "CHANGE_ME_SALT",
   "mqtt": { "broker_host": "mqtt.openwatt.eu", "broker_port": 8883 },
-  "ota": { "firmware_url": "https://api.openwatt.eu/ota" },
+  "ota": { "firmware_url": "https://api.openwatt.eu/api/p1m5/firmware" },
   "features": { "json_api_enabled": true, "mqtt_settings_ui": false },
   "theme": { "primary": "#2563eb", ... }
 }
 ```
 
-The `ota.firmware_url` field defaults to `api.openwatt.eu/ota` if omitted.
+The `ota.firmware_url` field defaults to `https://api.openwatt.eu/api/p1m5/firmware` if omitted.
 
 ## Coding Conventions
 
@@ -52,8 +52,8 @@ The `ota.firmware_url` field defaults to `api.openwatt.eu/ota` if omitted.
 
 - `SALT_STRING`, `MQTT_BROKER_HOST`, and `OTA_FIRMWARE_URL` are injected at
   build time via customer JSON or CI secrets.
-- The repo ships with `CHANGE_ME_SALT` / `mqtt.example.com` / `api.openwatt.eu/ota`
-  as defaults.
+- The repo ships with `CHANGE_ME_SALT` / `mqtt.example.com` /
+  `https://api.openwatt.eu/api/p1m5/firmware` as defaults.
 - **Never commit real credentials.**
 
 ## Releasing

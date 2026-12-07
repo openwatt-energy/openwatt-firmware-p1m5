@@ -104,8 +104,8 @@ jobs:
               echo "::error::$bin still references api.example.com!"
               exit 1
             fi
-            if ! strings "$bin" | grep -q "https://api.openwatt.eu/ota"; then
-              echo "::error::$bin missing expected OTA URL (https://api.openwatt.eu/ota)!"
+            if ! strings "$bin" | grep -q "https://api.openwatt.eu/api/p1m5/firmware"; then
+              echo "::error::$bin missing expected OTA URL (https://api.openwatt.eu/api/p1m5/firmware)!"
               exit 1
             fi
             if strings "$bin" | grep -q "mqtt.example.com"; then

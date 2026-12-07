@@ -6,7 +6,7 @@
 #include <WiFi.h>
 
 #ifndef OTA_FIRMWARE_URL
-#define OTA_FIRMWARE_URL "https://api.openwatt.eu/ota"
+#define OTA_FIRMWARE_URL "https://api.openwatt.eu/api/p1m5/firmware"
 #endif
 #define OTA_TIMEOUT_MS 120000  // 120 seconds - allow time for large firmware downloads
 

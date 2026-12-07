@@ -78,7 +78,7 @@ def generate_header(config, customer_name):
 
     ota = config.get("ota", {})
     lines.extend([
-        f'#define OTA_FIRMWARE_URL "{ota.get("firmware_url", "https://api.openwatt.eu/ota")}"',
+        f'#define OTA_FIRMWARE_URL "{ota.get("firmware_url", "https://api.openwatt.eu/api/p1m5/firmware")}"',
         "",
         "// Feature Flags",
     ])
