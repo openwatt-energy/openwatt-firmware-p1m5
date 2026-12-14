@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build and release (e.g. v1.0.48-rc2)"
+        description: "Tag to build and release (e.g. v1.0.49)"
         required: true
         type: string
 
@@ -86,6 +86,42 @@ jobs:
           ls -la
           echo "--- host .bin files ---"
           find . -maxdepth 3 -name '*.bin' 2>/dev/null
+
+      - name: Verify binaries
+        run: |
+          set -e
+          MAX_APP_SIZE=1310720
+          for bin in p1m5_v*-ow.bin p1m5_v*-soliseco.bin; do
+            echo "=== Verifying $bin ==="
+            test -f "$bin"
+            SIZE=$(stat -c%s "$bin")
+            echo "Size: $SIZE / $MAX_APP_SIZE bytes"
+            if [ "$SIZE" -gt "$MAX_APP_SIZE" ]; then
+              echo "::error::$bin ($SIZE bytes) exceeds default.csv app partition limit ($MAX_APP_SIZE bytes)!"
+              exit 1
+            fi
+            if strings "$bin" | grep -q "api.example.com"; then
+              echo "::error::$bin still references api.example.com!"
+              exit 1
+            fi
+            if ! strings "$bin" | grep -q "https://api.openwatt.eu/api/p1m5/firmware"; then
+              echo "::error::$bin missing expected OTA URL (https://api.openwatt.eu/api/p1m5/firmware)!"
+              exit 1
+            fi
+            if strings "$bin" | grep -q "mqtt.example.com"; then
+              echo "::error::$bin still references mqtt.example.com!"
+              exit 1
+            fi
+            if ! strings "$bin" | grep -q "mqtt.openwatt.eu"; then
+              echo "::error::$bin missing expected MQTT broker (mqtt.openwatt.eu)!"
+              exit 1
+            fi
+            if strings "$bin" | grep -q "CHANGE_ME_SALT"; then
+              echo "::error::$bin still contains CHANGE_ME_SALT placeholder!"
+              exit 1
+            fi
+          done
+          echo "All release binary verification checks passed."
 
       # Stage assets outside the repo: gh skips .gitignore'd paths.
       - name: Stage release assets

@@ -8,16 +8,13 @@ to serve firmware to it.
 The default firmware endpoint is:
 
 ```
-https://api.openwatt.eu/ota
+https://api.openwatt.eu/api/p1m5/firmware
 ```
 
-This is the value the firmware should use for `OTA_FIRMWARE_URL`
-(`src/ota_client.cpp`). The dongle sends both its update checks and its
-downloads to this single URL (no path or query is appended).
-
-> ⚠️ The code currently points at a placeholder
-> (`https://api.example.com/api/p1m5/firmware`). It must be switched to
-> `https://api.openwatt.eu/ota` (see "Open items" below).
+This is the value the firmware uses for `OTA_FIRMWARE_URL`
+(`src/ota_client.cpp` and `src/customers/*.json`). The dongle sends both its
+update checks and its downloads to this single URL (no path or query is
+appended).
 
 ## How the client behaves
 
@@ -110,7 +107,7 @@ Today the pieces are:
    PostgREST) records which version each dongle should run.
 3. **Serving** — an HTTP endpoint that reads the table and the storage bucket
    to answer the `HEAD`/`GET` protocol above (this is what
-   `api.openwatt.eu/ota` implements).
+   `https://api.openwatt.eu/api/p1m5/firmware` implements).
 
 ## Security
 
@@ -122,8 +119,6 @@ Today the pieces are:
 
 ## Open items
 
-- Change `OTA_FIRMWARE_URL` from `https://api.example.com/api/p1m5/firmware`
-  to `https://api.openwatt.eu/ota`.
 - Make the protocol more generic (server-driven) rather than tied to the
   `Xenn-*` header names, and consider serving firmware straight from GitHub
   Releases instead of Supabase / cloud storage.
