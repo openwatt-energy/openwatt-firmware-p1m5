@@ -27,9 +27,9 @@ const char* VALID_TELEGRAM =
   "0-0:96.13.1()\r\n"
   "0-0:96.13.0()\r\n"
   "1-0:1.4.0(00.010*kW)\r\n"
-  "1-0:1.6.0(00.010*kW)(250116170000W)\r\n"
+  "1-0:1.6.0(250116170000W)(00.010*kW)\r\n"
   "0-0:98.1.0(00.020*kW)\r\n"
-  "!A1B2\r\n";
+  "!873F\r\n";
 
 // Telegram without CRC (invalid)
 const char* INVALID_TELEGRAM_NO_CRC = 
@@ -71,6 +71,7 @@ void test_parse_valid_telegram(void) {
   TEST_ASSERT_FLOAT_WITHIN(0.001, 0.0, data.powerProduced);
   TEST_ASSERT_FLOAT_WITHIN(0.001, 0.010, data.avgDemand);
   TEST_ASSERT_FLOAT_WITHIN(0.001, 0.010, data.maxDemandMonth);
+  TEST_ASSERT_EQUAL_STRING("250116170000W", data.maxDemandTimestamp.c_str());
   TEST_ASSERT_FLOAT_WITHIN(0.001, 0.020, data.maxDemand13M);
 }
 
@@ -79,6 +80,28 @@ void test_parse_invalid_telegram_no_crc(void) {
   
   // Should fail CRC validation
   TEST_ASSERT_FALSE(data.valid);
+}
+
+void test_parse_rejects_bad_crc(void) {
+  String corrupted(VALID_TELEGRAM);
+  corrupted.replace("00.123*kW", "00.124*kW");
+  TEST_ASSERT_FALSE(P1Reader::parseTelegram(corrupted).valid);
+}
+
+void test_parse_distinguishes_zero_from_missing_measurements(void) {
+  const P1Data data = P1Reader::parseTelegram(
+    "/TEST\r\n\r\n"
+    "1-0:32.7.0(000.0*V)\r\n"
+    "1-0:52.7.0(bad*V)\r\n"
+    "1-0:1.7.0(00.000*kW)\r\n"
+    "!9DFA"
+  );
+  TEST_ASSERT_TRUE(data.valid);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, data.voltageL1);
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, data.voltageL2);
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, data.voltageL3);
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, data.powerConsumed);
+  TEST_ASSERT_EQUAL_FLOAT(-1.0f, data.powerProduced);
 }
 
 void test_parse_invalid_telegram_wrong_start(void) {

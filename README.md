@@ -27,6 +27,23 @@ pio run
 ./build-and-flash.sh
 ```
 
+## Soliseco P1M5 with Marstek CT003
+
+Build the HW3 profile from the project root.
+
+```bash
+pio run -e soliseco-p1m5-ct003
+```
+
+The setup page reports the Wi-Fi result and opens the dashboard at the
+dongle's local IP after a successful connection. The CT003 profile also
+provides Bluetooth discovery and native UDP measurements.
+
+Use the partition table from this build when installing on a test
+P1M5. This profile uses two 1.75 MiB application slots. The standard
+Soliseco profile uses 1.25 MiB slots, so installation from that layout
+requires updating the partition table over USB.
+
 ## Build with Docker
 
 No local PlatformIO/toolchain needed:

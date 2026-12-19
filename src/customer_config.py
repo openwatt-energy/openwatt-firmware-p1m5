@@ -140,7 +140,8 @@ try:
     pio_env = env.get("PIOENV", "")
     if pio_env and pio_env != "test":
         project_dir = Path(env.get("PROJECT_DIR", "."))
-        config_path = project_dir / "src" / "customers" / f"{pio_env}.json"
+        customer = env.GetProjectOption("custom_customer_config", pio_env)
+        config_path = project_dir / "src" / "customers" / f"{customer}.json"
         if config_path.exists():
             generate_from_json(config_path)
 except Exception:

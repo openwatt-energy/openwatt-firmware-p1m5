@@ -13,6 +13,7 @@ class WebAPI {
 public:
   static void setup(AsyncWebServer& server, Preferences& prefs, const String& deviceId, const String& serialNumber);
   static void setLatestData(const P1Data& data);
+  static P1Data getLatestData(unsigned long* ageMs = nullptr);
 
 private:
   static Preferences* prefs;

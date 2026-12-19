@@ -38,6 +38,7 @@
                     </button>
                 </div></div>
                 <button type=submit class="w-full sm:w-auto px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm font-medium">Save WiFi Settings</button>
+                <div id="wifiResult" role="status" aria-live="polite"></div>
             </form>
         </div>
         <div class="mt-4"><button type=button onclick="fetch('/api/system/clear-wifi',{method:'PATCH'}).then(()=>{alert('WiFi cleared! Refresh page.');window.location.reload();}).catch(e=>alert('Error: '+e))" class="px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 text-sm font-medium">Clear WiFi & Stop Reconnecting</button></div>
@@ -119,7 +120,100 @@
 
         function scanWiFi(){const list=document.getElementById('wifiList');list.innerHTML='<div class="text-sm text-gray-500">Scanning...</div>';fetch('/api/wifiscan').then(r=>r.json()).then(data=>{if(data.error){list.innerHTML='<div class="text-sm text-red-600">'+data.error+'</div>';return;}const nets=data.networks||[];if(nets.length===0){list.innerHTML='<div class="text-sm text-gray-500">No networks found</div>';return;}const selectHTML = "<select class=\"w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 text-sm mt-2\" onchange=\"document.getElementById('wifiSSID').value=this.value;\">" + "<option value=\"\" disabled selected>Select a scanned network...</option>" + nets.map(n => "<option value=\""+escapeHtml(n.ssid||'').replace(/\"/g, '&quot;')+"\">"+escapeHtml(n.ssid||'').replace(/\"/g, '&quot;')+" ("+(n.rssi||0)+" dBm)</option>").join('') + "</select>"; list.innerHTML=selectHTML;}).catch(()=>{list.innerHTML='<div class="text-sm text-red-600">Scan failed</div>';});}
 
-        document.getElementById('wifiForm').addEventListener('submit',(e)=>{e.preventDefault();const pwd=document.getElementById('wifiPassword').value;if(pwd.trim()===''){if(!confirm('You have left the password empty. Is it intentional to save an empty password for an open network?'))return;}fetch('/api/config/wifi',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({wifi:{ssid:document.getElementById('wifiSSID').value,password:pwd}})}).then(()=>{document.getElementById('message').innerHTML='<div class="mb-4 p-4 bg-emerald-50 text-emerald-700 rounded-lg">WiFi saved! Restarting...</div>';setTimeout(()=>window.location.href='/',2000);});});
+        const wifiForm = document.getElementById('wifiForm');
+        const wifiResult = document.getElementById('wifiResult');
+        const wifiSubmit = wifiForm.querySelector('button[type="submit"]');
+
+        function showWifiResult(message, tone, link) {
+            const colors = {
+                pending: 'bg-blue-50 text-blue-700',
+                success: 'bg-emerald-50 text-emerald-700',
+                failure: 'bg-red-50 text-red-700'
+            };
+            wifiResult.className = 'p-4 rounded-lg ' + colors[tone];
+            wifiResult.textContent = message;
+            if (link) {
+                const anchor = document.createElement('a');
+                anchor.href = link;
+                anchor.className = 'block mt-2 underline';
+                anchor.textContent = link;
+                wifiResult.appendChild(anchor);
+            }
+        }
+
+        async function wifiRequest(url, options = {}) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 2500);
+            try {
+                return await fetch(url, { ...options, cache: 'no-store', signal: controller.signal });
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        async function waitForWifiResult(attempt) {
+            const deadline = Date.now() + 42000;
+            while (Date.now() < deadline) {
+                let result;
+                try {
+                    const response = await wifiRequest('/api/wifi-setup-status');
+                    if (response.ok) result = await response.json();
+                } catch {
+                    // AP traffic can briefly stop while the station changes channels.
+                }
+                if (result && (attempt === undefined || result.attempt === attempt)) {
+                    if (result.status === 'success') {
+                        const url = 'http://' + result.ip + '/';
+                        showWifiResult('Wi-Fi connection successful. Opening the dongle on your local network…', 'success', url);
+                        setTimeout(() => window.location.replace(url), Math.max(1000, result.redirect_delay_ms + 1500));
+                        return;
+                    }
+                    if (result.status === 'failed') {
+                        showWifiResult('Wi-Fi connection failed. Check the network name and password, then try again.', 'failure');
+                        wifiSubmit.disabled = false;
+                        return;
+                    }
+                }
+                await new Promise(resolve => setTimeout(resolve, 750));
+            }
+            showWifiResult('Could not confirm the result. Reconnect to the dongle’s setup Wi-Fi to check the status.', 'failure',
+                'http://192.168.4.1/settings?wifi-setup');
+            wifiSubmit.disabled = false;
+        }
+
+        wifiForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const ssid = document.getElementById('wifiSSID').value;
+            const password = document.getElementById('wifiPassword').value;
+            if (!password && !confirm('Connect to this open network with an empty password?')) return;
+
+            wifiSubmit.disabled = true;
+            showWifiResult('Connecting to ' + ssid + '…', 'pending');
+            try {
+                const response = await wifiRequest('/api/config/wifi', {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ wifi: { ssid, password } })
+                });
+                const result = await response.json();
+                if (!response.ok) {
+                    showWifiResult(result.error || 'Could not start the Wi-Fi connection.', 'failure');
+                    wifiSubmit.disabled = false;
+                    return;
+                }
+                await waitForWifiResult(result.attempt);
+            } catch {
+                showWifiResult('Connection to the dongle was interrupted. Open its setup page to check the status.', 'failure',
+                    'http://192.168.4.1/settings?wifi-setup');
+                wifiSubmit.disabled = false;
+            }
+        });
+
+        if (new URLSearchParams(window.location.search).has('wifi-setup')) {
+            wifiSubmit.disabled = true;
+            showWifiResult('Checking the Wi-Fi connection…', 'pending');
+            waitForWifiResult();
+        }
 
         document.getElementById('creosForm').addEventListener('submit', (e) => {
             e.preventDefault();

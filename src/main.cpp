@@ -13,6 +13,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
+#include <ESPmDNS.h>
 #include <ArduinoJson.h>
 #include <ESPAsyncWebServer.h>
 #include <AsyncTCP.h>
@@ -24,10 +25,16 @@
 #include "config.h"
 
 #include "serial_console.h"
+#include "api_watchdog.h"
 #include "wifi_manager.h"
 #include "p1_reader.h"
 #include "p1_dispatch.h"
 #include "web_api.h"
+#if ENABLE_MARSTEK_CT003
+#include <esp_wifi.h>
+#include "marstek_ct003/service.h"
+#include "marstek_ct003_meter.h"
+#endif
 #include "led_handler.h"
 #if ENABLE_MQTT
 #include "mqtt_client.h"
@@ -587,6 +594,8 @@ void onP1DataReceived(const P1Data& data) {
   }
   #endif
 
+  if (!data.valid) return;
+
   // Merge data - only update fields that have values in the new telegram
   // This handles meters that send different telegram types (energy vs voltage/current)
   if (data.equipmentId.length() > 0) latestData.equipmentId = data.equipmentId;
@@ -596,8 +605,8 @@ void onP1DataReceived(const P1Data& data) {
   if (data.consumptionT2 > 0) latestData.consumptionT2 = data.consumptionT2;
   if (data.productionT1 > 0) latestData.productionT1 = data.productionT1;
   if (data.productionT2 > 0) latestData.productionT2 = data.productionT2;
-  if (data.powerConsumed > 0) latestData.powerConsumed = data.powerConsumed;
-  if (data.powerProduced > 0) latestData.powerProduced = data.powerProduced;
+  if (data.powerConsumed >= 0) latestData.powerConsumed = data.powerConsumed;
+  if (data.powerProduced >= 0) latestData.powerProduced = data.powerProduced;
   if (data.powerImportL1 >= 0) latestData.powerImportL1 = data.powerImportL1;
   if (data.powerImportL2 >= 0) latestData.powerImportL2 = data.powerImportL2;
   if (data.powerImportL3 >= 0) latestData.powerImportL3 = data.powerImportL3;
@@ -624,13 +633,17 @@ void onP1DataReceived(const P1Data& data) {
   if (data.currentL1 >= 0) latestData.currentL1 = data.currentL1;
   if (data.currentL2 >= 0) latestData.currentL2 = data.currentL2;
   if (data.currentL3 >= 0) latestData.currentL3 = data.currentL3;
-  if (data.currentTotal >= 0) latestData.currentTotal = data.currentTotal;
+  latestData.currentTotal = latestData.currentL1 + latestData.currentL2 + latestData.currentL3;
 
   // Switch position
   if (data.switchPosition >= 0) latestData.switchPosition = data.switchPosition;
 
   latestData.valid = true;
 
+#if ENABLE_MARSTEK_CT003
+  const auto ctGrid = makeCT003Grid(data, latestData);
+  if (ctGrid.valid) MarstekCT003::publishGrid(ctGrid, millis());
+#endif
   WebAPI::setLatestData(latestData);
   publishToMQTT(latestData);
   broadcastToWebSocket(latestData);
@@ -640,7 +653,7 @@ void onP1DataReceived(const P1Data& data) {
 // WEBSOCKET BROADCASTING
 // ============================================================================
 
-void broadcastToWebSocket(const P1Data& data) {
+static String serializeLiveData(const P1Data& data) {
   JsonDocument doc;
 
   // Add server timestamp so UI can see update frequency even if meter data unchanged
@@ -692,7 +705,18 @@ void broadcastToWebSocket(const P1Data& data) {
   String jsonString;
   serializeJson(doc, jsonString);
 
-  ws.textAll(jsonString);
+  // DSMR telegram fields are ASCII. Replace unexpected bytes before sending
+  // a WebSocket text frame, which browsers require to be valid UTF-8.
+  for (size_t i = 0; i < jsonString.length(); ++i) {
+    if (static_cast<uint8_t>(jsonString[i]) >= 0x80) {
+      jsonString[i] = '?';
+    }
+  }
+  return jsonString;
+}
+
+void broadcastToWebSocket(const P1Data& data) {
+  ws.textAll(serializeLiveData(data));
 }
 
 // ============================================================================
@@ -704,8 +728,9 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
   if (type == WS_EVT_CONNECT) {
     SerialConsole::println("WebSocket client connected: " + String(client->id()));
     // Send initial data immediately
-    if (latestData.valid) {
-      broadcastToWebSocket(latestData);
+    const P1Data snapshot = WebAPI::getLatestData();
+    if (snapshot.valid) {
+      client->text(serializeLiveData(snapshot));
     }
   }
   else if (type == WS_EVT_DISCONNECT) {
@@ -719,6 +744,22 @@ void onWebSocketEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
 // ============================================================================
 // SETUP & MAIN LOOP
 // ============================================================================
+
+#if ENABLE_MARSTEK_CT003
+// Keep meter replies responsive while the firmware connects to its MQTT broker.
+static void marstekNetworkTask(void*) {
+  for (;;) {
+    MarstekCT003::Network ctNetwork;
+    if (WiFiManager::isConnected()) {
+      ctNetwork.ip = WiFi.localIP();
+      ctNetwork.rssi = WiFi.RSSI();
+      WiFi.SSID().toCharArray(ctNetwork.ssid, sizeof(ctNetwork.ssid));
+    }
+    MarstekCT003::loop(ctNetwork, millis());
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+#endif
 
 void setup() {
   // Initialize LED first (device powered)
@@ -814,14 +855,34 @@ void setup() {
   SerialConsole::flush();
   yield();
   WiFiManager::begin(preferences, state.deviceId);
+#if ENABLE_MARSTEK_CT003
+  // Enable Wi-Fi radio coexistence before starting Bluetooth.
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
+  wifi_ps_type_t powerSave = WIFI_PS_NONE;
+  if (esp_wifi_get_ps(&powerSave) == ESP_OK && powerSave != WIFI_PS_NONE) {
+    MarstekCT003::begin();
+    if (xTaskCreate(marstekNetworkTask, "ct003_net", 4096, nullptr, 1, nullptr) != pdPASS) {
+      SerialConsole::println("[Marstek CT003] Could not start UDP task");
+    }
+  } else {
+    SerialConsole::println("[Marstek CT003] BLE skipped: Wi-Fi radio coexistence unavailable");
+  }
+#endif
   // Set LED to blue (AP mode active, trying to connect)
   LEDHandler::setAPMode(true, false, true);
   yield();
   delay(100);
 
   // ArduinoOTA: listen on port 3232 for pio run -t upload --upload-port <device-ip>
+#ifdef LOCAL_MDNS_HOSTNAME
+  ArduinoOTA.setHostname(LOCAL_MDNS_HOSTNAME);
+#else
   ArduinoOTA.setHostname(state.serialNumber.c_str());
+#endif
   ArduinoOTA.begin();
+#ifdef LOCAL_MDNS_HOSTNAME
+  MDNS.setInstanceName(state.serialNumber);
+#endif
   SerialConsole::println("ArduinoOTA ready (port 3232)");
   yield();
   delay(100);
@@ -833,14 +894,12 @@ void setup() {
   yield();
   // Use hardcoded production secret key from config.h
   String mqttSecretKey = SALT_STRING;
-  SerialConsole::println("MQTT: Using hardcoded secret key");
-  // Set default MQTT topic if not configured
-  if (preferences.getString("mqtt_topic", "").length() == 0) {
-    preferences.putString("mqtt_topic", "P1M5/");
-    SerialConsole::println("MQTT: Set default topic to P1M5/");
+  if (mqttSecretKey.length() > 0 && mqttSecretKey != "CHANGE_ME_SALT") {
+    MQTTClient::begin(preferences, state.deviceId, mqttSecretKey);
+    MQTTClient::setMessageCallback(handleMQTTCommand);
+  } else {
+    SerialConsole::println("MQTT disabled: production key unavailable");
   }
-  MQTTClient::begin(preferences, state.deviceId, mqttSecretKey);
-  MQTTClient::setMessageCallback(handleMQTTCommand);
   yield();
   delay(100);
   #else
@@ -855,6 +914,14 @@ void setup() {
   yield();
   ws.onEvent(onWebSocketEvent);
   server.addHandler(&ws);
+  server.on("/api/live/snapshot", HTTP_GET, [](AsyncWebServerRequest *request) {
+    const P1Data snapshot = WebAPI::getLatestData();
+    if (!snapshot.valid) {
+      request->send(503, "application/json", "{}");
+      return;
+    }
+    request->send(200, "application/json", serializeLiveData(snapshot));
+  });
   yield();
   delay(100);
 
@@ -871,6 +938,7 @@ void setup() {
   SerialConsole::flush();
   yield();
   server.begin();
+  APIWatchdog::begin();
   SerialConsole::println("HTTP server started on port 80");
   SerialConsole::flush();
   yield();
@@ -908,6 +976,7 @@ void setup() {
 
 void loop() {
   yield();
+
   ArduinoOTA.handle();
   yield();
   P1Reader::loop();  // Serial1 init after ~5s (avoids WDT in P1 task)
@@ -917,7 +986,9 @@ void loop() {
 
   // Maintain MQTT connection (if enabled)
   #if ENABLE_MQTT
-  MQTTClient::reconnect();
+  if (WiFiManager::isConnected() && !WiFiManager::setupStatus().pending()) {
+    MQTTClient::reconnect();
+  }
   MQTTClient::loop();
   yield();
 

@@ -115,6 +115,7 @@ public:
   /** Call from main loop() to run Serial2 init after ~5s (avoids WDT in task). */
   static void loop();
   static P1Data parseTelegram(const String& telegram);
+  static constexpr unsigned long DATA_TIMEOUT_MS = 10000;
   static bool isConnected();
   static unsigned long getBytesReceived();  // Debug: total bytes received on Serial1
   static String getLastRawTelegram();  // Debug: get last raw telegram received
@@ -123,7 +124,8 @@ public:
 
 private:
   static void p1ReaderTask(void* pvParameters);
-  static bool meterConnected;
+  static P1Data parseTelegram(const String& telegram, bool authenticated);
+  static void storeRawTelegram(const String& telegram);
   static unsigned long bytesReceived;  // Debug counter
   static String lastRawTelegram;  // Debug: store last raw telegram
   static unsigned long telegramCount;  // Debug: count telegrams

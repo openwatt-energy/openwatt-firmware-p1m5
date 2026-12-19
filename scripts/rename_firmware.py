@@ -10,7 +10,12 @@ creos -> creos).
 import shutil
 from pathlib import Path
 
-VARIANT_BY_ENV = {"openwatt": "ow", "soliseco": "soliseco", "creos": "creos"}
+VARIANT_BY_ENV = {
+    "openwatt": "ow",
+    "soliseco": "soliseco",
+    "creos": "creos",
+    "soliseco-p1m5-ct003": "ct003-soliseco",
+}
 
 
 def _read_define(path, name):
@@ -41,12 +46,12 @@ def rename_firmware(target, source, env):
 
     shutil.copy2(src_file, build_dir / new_name)
     shutil.copy2(src_file, project_dir / new_name)
-    print(f"✓ Created {new_name}")
+    print(f"Created {new_name}")
 
 
 try:
     Import("env")
     env.AddPostAction("$BUILD_DIR/firmware.bin", rename_firmware)
-    print("✓ Post-build rename script registered")
+    print("Post-build rename script registered")
 except Exception:
     pass

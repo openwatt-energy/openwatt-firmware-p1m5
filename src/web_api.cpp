@@ -1,11 +1,14 @@
 #include "web_api.h"
 #include "config.h"
 #include "wifi_manager.h"
+#include "api_watchdog.h"
 #include "serial_console.h"
-#include "web_ui.h"
 #include "ota_client.h"
 #include "generated/templates.h"
+#include <cstring>
+#include <ESPmDNS.h>
 #include <nvs.h>
+#include <freertos/semphr.h>
 
 #if ENABLE_MQTT
 #include "mqtt_client.h"
@@ -17,6 +20,12 @@
 
 #define DEFAULT_MQTT_PORT 1883
 #define NVS_NAMESPACE "openwatt"
+
+namespace {
+constexpr char HOMEWIZARD_TYPE[] = "HWE-P1";
+constexpr char HOMEWIZARD_NAME[] = "P1 Meter";
+constexpr char HOMEWIZARD_API_VERSION[] = "v1";
+}
 
 static String getNvsString(const char* key) {
   nvs_handle_t h;
@@ -53,11 +62,44 @@ Preferences* WebAPI::prefs = nullptr;
 String WebAPI::deviceId;
 String WebAPI::serialNumber;
 P1Data WebAPI::latestData;
+static StaticSemaphore_t meterDataMutexStorage;
+static SemaphoreHandle_t meterDataMutex;
+static unsigned long latestDataReceivedMs;
 
 void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& devId, const String& serial) {
+  meterDataMutex = xSemaphoreCreateMutexStatic(&meterDataMutexStorage);
   WebAPI::prefs = &prefs;
   WebAPI::deviceId = devId;
   WebAPI::serialNumber = serial;
+
+  String homeWizardSerial = WiFi.macAddress();
+  homeWizardSerial.replace(":", "");
+  homeWizardSerial.toLowerCase();
+
+  if (MDNS.addService("hwenergy", "tcp", 80)) {
+    MDNS.addServiceTxt("hwenergy", "tcp", "api_enabled", "1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "path", "/api/v1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "serial", homeWizardSerial.c_str());
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_name", HOMEWIZARD_NAME);
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_type", HOMEWIZARD_TYPE);
+  } else {
+    SerialConsole::println("[HomeWizard] Could not register the mDNS service");
+  }
+
+  server.on("/api", HTTP_GET, [homeWizardSerial](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["product_type"] = HOMEWIZARD_TYPE;
+    doc["product_name"] = HOMEWIZARD_NAME;
+    doc["serial"] = homeWizardSerial;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["api_version"] = HOMEWIZARD_API_VERSION;
+    String response;
+    serializeJson(doc, response);
+    request->send(200, "application/json", response);
+  }).setFilter([](AsyncWebServerRequest *request) {
+    // ESPAsyncWebServer also matches subpaths; keep the other API routes.
+    return request->url() == "/api";
+  });
 
   // GET /api/config
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -123,6 +165,9 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     doc["firmware_version"] = FIRMWARE_VERSION;
     doc["serial_number"] = WebAPI::serialNumber;
     doc["device_id"] = WebAPI::deviceId;
+    doc["ip_address"] = WiFiManager::isConnected()
+      ? WiFiManager::getIP() : request->client()->localIP().toString();
+    APIWatchdog::addDiagnostics(doc.as<JsonObject>());
 
     // Customer info
     doc["customer"] = CUSTOMER_NAME;
@@ -143,7 +188,7 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // GET /api/meter - latest DSMR P1 reading (JSON, poll when WebSocket not used)
   server.on("/api/meter", HTTP_GET, [](AsyncWebServerRequest *request){
-    const P1Data& d = WebAPI::latestData;
+    const P1Data d = WebAPI::getLatestData();
     JsonDocument doc;
     doc["meter_connected"] = P1Reader::isConnected();
     doc["valid"] = d.valid;
@@ -184,8 +229,17 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // GET /api/v1/data - Home Assistant compatible energy data endpoint
   server.on("/api/v1/data", HTTP_GET, [](AsyncWebServerRequest *request){
-    const P1Data& d = WebAPI::latestData;
+    unsigned long ageMs;
+    const P1Data d = WebAPI::getLatestData(&ageMs);
     JsonDocument doc;
+    if (d.valid) {
+      const bool fresh = ageMs <= P1Reader::DATA_TIMEOUT_MS && P1Reader::isConnected();
+      doc["meter_data_status"] = fresh ? "fresh" : "stale";
+      doc["meter_data_age_ms"] = ageMs;
+    } else {
+      doc["meter_data_status"] = "waiting";
+      doc["meter_data_age_ms"] = nullptr;
+    }
 
     // WiFi information
     if (WiFiManager::isConnected()) {
@@ -287,42 +341,63 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     }
   });
 
-  // PATCH /api/config/wifi - body can arrive in chunks, so accumulate then parse once
-  static String wifiPatchBody;
-  server.on("/api/config/wifi", HTTP_PATCH, [](AsyncWebServerRequest *request){}, NULL,
-    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total){
-      if (index == 0) wifiPatchBody = "";
-      if (data && len) wifiPatchBody.concat((const char*)data, len);
-      if (index + len < total) return;  // more chunks to come
-
+  server.on("/api/config/wifi", HTTP_PATCH, [](AsyncWebServerRequest *request) {
+      if (!request->_tempObject) {
+        request->send(400, "application/json", "{\"error\":\"Invalid Wi-Fi settings\"}");
+        return;
+      }
       JsonDocument doc;
-      DeserializationError error = deserializeJson(doc, wifiPatchBody);
-      if (error || !doc["wifi"].is<JsonObject>()) {
-        request->send(400, "application/json", "{\"error\":\"Invalid request\"}");
+      const auto error = deserializeJson(doc, static_cast<const char*>(request->_tempObject),
+                                         request->contentLength());
+      const auto ssid = doc["wifi"]["ssid"].as<JsonString>();
+      const auto password = doc["wifi"]["password"].as<JsonString>();
+      if (error || ssid.size() == 0 || ssid.size() > 32 || password.size() > 64 ||
+          strlen(ssid.c_str()) != ssid.size() ||
+          (!password.isNull() && strlen(password.c_str()) != password.size())) {
+        request->send(400, "application/json", "{\"error\":\"Invalid Wi-Fi settings\"}");
         return;
       }
-      JsonObject wifi = doc["wifi"];
-      char ssidBuf[64];
-      char pwdBuf[64];
-      const char* sp = wifi["ssid"].as<const char*>();
-      const char* pp = wifi["password"].as<const char*>();
-      if (sp) { strncpy(ssidBuf, sp, sizeof(ssidBuf) - 1); ssidBuf[sizeof(ssidBuf) - 1] = '\0'; } else { ssidBuf[0] = '\0'; }
-      if (pp) { strncpy(pwdBuf, pp, sizeof(pwdBuf) - 1); pwdBuf[sizeof(pwdBuf) - 1] = '\0'; } else { pwdBuf[0] = '\0'; }
-      String ssidCopy(ssidBuf);
-      String pwdCopy(pwdBuf);
-      SerialConsole::println("Saving WiFi credentials:");
-      SerialConsole::println("  SSID: " + ssidCopy);
-      if (ssidCopy.length() == 0) {
-        request->send(400, "application/json", "{\"error\":\"SSID cannot be empty\"}");
+      const uint32_t id = WiFiManager::startSetup(ssid.c_str(), password.isNull() ? "" : password.c_str());
+      if (!id) {
+        request->send(409, "application/json", "{\"error\":\"A Wi-Fi connection attempt is already in progress\"}");
         return;
       }
-      WiFiManager::saveCredentials(*WebAPI::prefs, ssidBuf, pwdBuf);
-      request->send(200, "application/json", "{\"status\":\"ok\",\"message\":\"WiFi credentials saved, device will restart\"}");
-      delay(2000);
-      SerialConsole::println("Restarting...");
-      ESP.restart();
+      JsonDocument reply;
+      reply["status"] = "ok";
+      reply["attempt"] = id;
+      String json;
+      serializeJson(reply, json);
+      request->send(200, "application/json", json);
+    }, nullptr,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      if (!total || total > 640 || index > total || len > total - index) return;
+      if (index == 0) request->_tempObject = malloc(total);
+      if (request->_tempObject) memcpy(static_cast<char*>(request->_tempObject) + index, data, len);
     }
   );
+
+  server.on("/api/wifi-setup-status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    const auto setup = WiFiManager::setupStatus();
+    JsonDocument doc;
+    doc["attempt"] = setup.id;
+    switch (setup.state) {
+      case WiFiSetupState::Idle: doc["status"] = "idle"; break;
+      case WiFiSetupState::Queued:
+      case WiFiSetupState::Disconnecting:
+      case WiFiSetupState::Connecting: doc["status"] = "connecting"; break;
+      case WiFiSetupState::Failed: doc["status"] = "failed"; break;
+      case WiFiSetupState::Success:
+        doc["status"] = "success";
+        doc["ip"] = IPAddress(setup.ip).toString();
+        doc["redirect_delay_ms"] = setup.redirectDelayMs();
+        break;
+    }
+    String json;
+    serializeJson(doc, json);
+    auto* response = request->beginResponse(200, "application/json", json);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+  });
 
   // PATCH /api/config/creos_key
   server.on("/api/config/creos_key", HTTP_PATCH, [](AsyncWebServerRequest *request){}, NULL,
@@ -377,6 +452,10 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // GET /api/wifiscan - Simple and reliable WiFi scan
   server.on("/api/wifiscan", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (WiFiManager::setupStatus().pending()) {
+      request->send(409, "application/json", "{\"error\":\"A Wi-Fi connection attempt is already in progress\"}");
+      return;
+    }
     JsonDocument doc;
     JsonArray networks = doc["networks"].to<JsonArray>();
 
@@ -475,6 +554,10 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // PATCH /api/system/clear-wifi - clear WiFi credentials and stop reconnecting
   server.on("/api/system/clear-wifi", HTTP_PATCH, [](AsyncWebServerRequest *request){
+    if (WiFiManager::setupStatus().pending()) {
+      request->send(409, "application/json", "{\"error\":\"A Wi-Fi connection attempt is already in progress\"}");
+      return;
+    }
     Preferences prefs;
     prefs.begin("openwatt", false);
     prefs.remove("wifi_ssid");
@@ -552,22 +635,19 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   });
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+    if ((WiFi.getMode() & WIFI_AP) && request->client()->localIP() == WiFi.softAPIP()) {
       request->redirect("/settings");
       return;
     }
-    String html = getWebPage("/");
-    request->send(200, "text/html", html);
+    request->send_P(200, "text/html", TEMPLATE_DASHBOARD);
   });
 
   server.on("/settings", HTTP_GET, [](AsyncWebServerRequest *request){
-    String html = getWebPage("/settings");
-    request->send(200, "text/html", html);
+    request->send_P(200, "text/html", TEMPLATE_SETTINGS);
   });
 
   server.on("/system", HTTP_GET, [](AsyncWebServerRequest *request){
-    String html = getWebPage("/system");
-    request->send(200, "text/html", html);
+    request->send_P(200, "text/html", TEMPLATE_SYSTEM);
   });
 
   // GET /api/debug/p1 - Debug P1 serial statistics
@@ -594,5 +674,16 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 }
 
 void WebAPI::setLatestData(const P1Data& data) {
+  xSemaphoreTake(meterDataMutex, portMAX_DELAY);
   latestData = data;
+  latestDataReceivedMs = millis();
+  xSemaphoreGive(meterDataMutex);
+}
+
+P1Data WebAPI::getLatestData(unsigned long* ageMs) {
+  xSemaphoreTake(meterDataMutex, portMAX_DELAY);
+  const P1Data data = latestData;
+  if (ageMs) *ageMs = millis() - latestDataReceivedMs;
+  xSemaphoreGive(meterDataMutex);
+  return data;
 }
