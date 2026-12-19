@@ -25,6 +25,7 @@
 #define MODULE_WEB     "WEB"
 #define MODULE_OTA     "OTA"
 #define MODULE_CONFIG  "CFG"
+#define MODULE_LAN     "LAN"
 
 // Global log level (can be changed at runtime or compile time)
 #ifndef LOG_LEVEL

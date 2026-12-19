@@ -52,12 +52,12 @@ void MQTTClient::begin(Preferences& prefs, const String& devId, const String& se
   if (config.host.length() > 0) {
     client->setServer(config.host.c_str(), config.port);
     // Increase buffer size to handle large JSON payloads (default is only 256 bytes)
-    client->setBufferSize(4096);
+    client->setBufferSize(MQTT_MAX_BUFFER_SIZE);
     LOG_INFO(MODULE_MQTT, "MQTT configured:");
     LOG_INFO(MODULE_MQTT, "  Host: %s:%d", config.host.c_str(), config.port);
     LOG_INFO(MODULE_MQTT, "  Topic: %s", config.topic.c_str());
     LOG_INFO(MODULE_MQTT, "  TLS: %s", useSecure ? "Yes" : "No");
-    LOG_INFO(MODULE_MQTT, "  Buffer: 4096 bytes");
+    LOG_INFO(MODULE_MQTT, "  Buffer: %d bytes", MQTT_MAX_BUFFER_SIZE);
   } else {
     LOG_WARN(MODULE_MQTT, "MQTT not configured");
   }
@@ -201,7 +201,7 @@ void MQTTClient::setConfig(const MQTTConfig& newConfig) {
       client = new PubSubClient(wifiClientPlain);
     }
     client->setServer(config.host.c_str(), config.port);
-    client->setBufferSize(4096);
+    client->setBufferSize(MQTT_MAX_BUFFER_SIZE);
   }
 }
 
