@@ -2,9 +2,18 @@
 #define CONFIG_H
 
 // Feature flags — native Espressif (PlatformIO) build is the main firmware
+#ifndef ENABLE_P1_READER
 #define ENABLE_P1_READER 1  // DSMR P1 reader enabled
+#endif
+#ifndef ENABLE_MQTT
 #define ENABLE_MQTT 1       // MQTT client enabled
+#endif
+#ifndef ENABLE_OTA
 #define ENABLE_OTA 1        // OTA updates enabled
+#endif
+#ifndef ENABLE_LAN_GATEWAY
+#define ENABLE_LAN_GATEWAY 1  // Local LAN Edge Gateway (Modbus TCP + Speedwire)
+#endif
 
 // Include customer config first (if defined) for version suffix and settings
 #ifdef CUSTOMER_CONFIG_H
@@ -12,7 +21,7 @@
 #endif
 
 // Firmware version (bump on release: minor = features, patch = fixes)
-#define FIRMWARE_VERSION_BASE "v1.0.49"
+#define FIRMWARE_VERSION_BASE "v1.1.0-rc1"
 
 #ifdef FIRMWARE_VERSION_SUFFIX
   #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_VERSION_SUFFIX
@@ -58,12 +67,18 @@
 // MQTT Status publish interval (milliseconds) - default 60 seconds for firmware info
 #define MQTT_STATUS_INTERVAL_MS 60000
 
+// PubSubClient packet buffer size (must remain >= 2048 for LAN Gateway commands)
+#ifndef MQTT_MAX_BUFFER_SIZE
+  #define MQTT_MAX_BUFFER_SIZE 4096
+#endif
+
 // NVS Keys for runtime overrides
 #define NVS_KEY_FINGERPRINT "customer_fingerprint"
 #define NVS_KEY_MQTT_HOST "mqtt_host"
 #define NVS_KEY_MQTT_INTERVAL "mqtt_interval"
 #define NVS_KEY_REBOOT_COUNT "reboot_count"
 #define NVS_KEY_CREOS_KEY "creos_key"
+#define NVS_KEY_LAN_CONFIG "lan_cfg"
 
 // NVS namespace
 #define NVS_NAMESPACE "openwatt"
