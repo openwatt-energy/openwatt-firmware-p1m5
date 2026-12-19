@@ -1,3 +1,4 @@
+#ifdef ARDUINO
 #include <unity.h>
 #include <Arduino.h>
 #include "p1_reader.h"
@@ -95,3 +96,4 @@ void test_parse_empty_telegram(void) {
 }
 
 // Test functions - main() is in test_main.cpp
+#endif

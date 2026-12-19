@@ -35,6 +35,10 @@
 #if ENABLE_OTA
 #include "ota_update.h"
 #endif
+#if ENABLE_LAN_GATEWAY
+#include "lan_config.h"
+#include "lan_gateway.h"
+#endif
 
 // Forward declarations
 String getFingerprint();
@@ -458,12 +462,23 @@ void publishRawTelegram(const String& rawData) {
 void handleMQTTCommand(const String& topic, const String& payload) {
   SerialConsole::println("[MQTT] Command received on topic: " + topic);
 
+  #if ENABLE_LAN_GATEWAY
+  if (payload.length() > LanConfig::MAX_PAYLOAD_BYTES) {
+    SerialConsole::println("[MQTT] Command payload too large");
+    LanGateway::enqueueConfigError("set", "payload_too_large", "payload exceeds 3584 bytes");
+    return;
+  }
+  #endif
+
   // Parse JSON command
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, payload);
 
   if (error) {
     SerialConsole::println("[MQTT] JSON parse error: " + String(error.c_str()));
+    #if ENABLE_LAN_GATEWAY
+    LanGateway::enqueueConfigError("set", "invalid_json", error.c_str());
+    #endif
     return;
   }
 
@@ -473,6 +488,12 @@ void handleMQTTCommand(const String& topic, const String& payload) {
   }
 
   String cmd = doc["cmd"].as<String>();
+
+  #if ENABLE_LAN_GATEWAY
+  if (LanGateway::handleCommand(cmd.c_str(), payload, doc)) {
+    return;
+  }
+  #endif
 
   if (cmd == "enable_raw_debug") {
     unsigned long duration = 300;  // Default 5 minutes
@@ -884,6 +905,16 @@ void setup() {
   yield();
   delay(100);
 
+  // Setup LAN Edge Gateway (if enabled)
+  #if ENABLE_LAN_GATEWAY && ENABLE_MQTT
+  SerialConsole::println("Setting up LAN Edge Gateway...");
+  SerialConsole::flush();
+  yield();
+  LanGateway::begin(state.deviceId);
+  yield();
+  delay(100);
+  #endif
+
   // Setup OTA Updates (if enabled)
   #if ENABLE_OTA
   SerialConsole::println("Setting up OTA...");
@@ -919,6 +950,9 @@ void loop() {
   #if ENABLE_MQTT
   MQTTClient::reconnect();
   MQTTClient::loop();
+  #if ENABLE_LAN_GATEWAY
+  LanGateway::loop();
+  #endif
   yield();
 
   if (rawDebugState.enabled && rawDebugState.pendingRawTelegram.length() > 0) {
