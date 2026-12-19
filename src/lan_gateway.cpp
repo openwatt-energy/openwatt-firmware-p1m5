@@ -31,7 +31,7 @@ static constexpr uint32_t HEAL_COOLDOWN_MS = 300000u;
 static constexpr uint16_t HEAL_TRIGGER_FAILS = 3u;
 static constexpr uint16_t OFFLINE_BACKOFF_INTERVAL_S = 60u;
 static constexpr size_t OUTBOX_CAPACITY = 4u;
-static constexpr uint32_t GATEWAY_TASK_STACK_BYTES = 4096u;
+static constexpr uint32_t GATEWAY_TASK_STACK_BYTES = 6144u;
 static constexpr UBaseType_t GATEWAY_TASK_PRIORITY = 1u;  // Strictly < P1_Reader (3)
 
 struct DeviceRuntime {
@@ -48,6 +48,32 @@ struct OutboxItem {
     String topic;
     String payload;
 };
+
+// Task-exclusive scratch buffers (owned solely by the single LAN_Gateway task).
+// Poll and scan execute sequentially in runTaskLoop() and never overlap, so
+// sharing a union keeps static DRAM compact while eliminating stack frames
+// and dynamic heap churn.
+struct PollScratch {
+    LanConfig::DeviceConfig devCopy;
+    LanModbusCodec::RegSpan spans[LanConfig::MAX_REGS_PER_DEVICE];
+    LanModbusCodec::DecodedValue values[LanConfig::MAX_REGS_PER_DEVICE];
+    bool hasValue[LanConfig::MAX_REGS_PER_DEVICE];
+    uint16_t regBuf[LanModbusCodec::MAX_BATCH_REGS];
+    char telBuf[LanConfig::MAX_TELEMETRY_BYTES + 1u];
+    uint32_t healSwIps[LanConfig::MAX_DISCOVERED_DEVICES];
+};
+
+struct ScanScratch {
+    LanConfig::DiscoveredDevice found[LanConfig::MAX_DISCOVERED_DEVICES];
+    char outBuf[LanConfig::MAX_PAYLOAD_BYTES + 1u];
+};
+
+union TaskWorkBuffers {
+    PollScratch poll;
+    ScanScratch scan;
+};
+
+static TaskWorkBuffers g_taskWork;
 
 SemaphoreHandle_t g_mutex = nullptr;
 TaskHandle_t g_taskHandle = nullptr;
@@ -78,6 +104,32 @@ volatile bool g_otaPaused = false;
 
 bool isPausedForOta() {
     return g_otaPaused || (LEDHandler::getStatus() == LEDStatus::OTA_IN_PROGRESS);
+}
+
+bool isScanPending() {
+    bool pending = false;
+    if (g_mutex && xSemaphoreTake(g_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        pending = g_scanPending;
+        xSemaphoreGive(g_mutex);
+    }
+    return pending;
+}
+
+void finishScanState(bool recordCooldown, bool deep, uint32_t endMs) {
+    // Retry until g_mutex is acquired so g_scanInProgress can never wedge true.
+    while (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    g_scanInProgress = false;
+    if (recordCooldown) {
+        g_hasAnyScan = true;
+        g_lastAnyScanEndMs = endMs;
+        if (deep) {
+            g_hasDeepScan = true;
+            g_lastDeepScanEndMs = endMs;
+        }
+    }
+    xSemaphoreGive(g_mutex);
 }
 
 void resetRuntimeAll() {
@@ -176,7 +228,7 @@ void loadConfigFromNvs() {
     LOG_INFO(MODULE_LAN, "Loaded %u LAN device(s) from NVS", g_config.device_count);
 }
 
-void enqueueConfigSnapshot(const char* event) {
+__attribute__((noinline)) void enqueueConfigSnapshot(const char* event) {
     char* buf = new (std::nothrow) char[LanConfig::MAX_PAYLOAD_BYTES + 1u];
     if (!buf) {
         return;
@@ -205,9 +257,9 @@ void enqueueConfigSnapshot(const char* event) {
     delete[] buf;
 }
 
-void enqueueDiscoveredStatus(const char* reqId,
-                             const char* status,
-                             uint32_t retryAfterS) {
+__attribute__((noinline)) void enqueueDiscoveredStatus(const char* reqId,
+                                                       const char* status,
+                                                       uint32_t retryAfterS) {
     char buf[256];
     const size_t len = LanConfig::serializeDiscovered(g_deviceId.c_str(),
                                                       millis() / 1000u,
@@ -227,12 +279,12 @@ void enqueueDiscoveredStatus(const char* reqId,
     }
 }
 
-void tryHealDeviceIp(uint8_t devIdx,
-                     uint32_t expectedGen,
-                     const LanConfig::DeviceConfig& dev,
-                     uint32_t localIp,
-                     uint32_t subnetMask) {
-    uint32_t swIps[LanConfig::MAX_DISCOVERED_DEVICES];
+__attribute__((noinline)) void tryHealDeviceIp(uint8_t devIdx,
+                                               uint32_t expectedGen,
+                                               const LanConfig::DeviceConfig& dev,
+                                               uint32_t localIp,
+                                               uint32_t subnetMask) {
+    uint32_t* swIps = g_taskWork.poll.healSwIps;
     const uint8_t swCount = LanDiscovery::discoverSpeedwireIps(
         localIp, subnetMask, swIps, LanConfig::MAX_DISCOVERED_DEVICES, &g_otaPaused);
 
@@ -284,12 +336,12 @@ void tryHealDeviceIp(uint8_t devIdx,
     }
 }
 
-void handlePollFailure(uint8_t devIdx,
-                       uint32_t expectedGen,
-                       const LanConfig::DeviceConfig& dev,
-                       const char* errCode,
-                       uint32_t localIp,
-                       uint32_t subnetMask) {
+__attribute__((noinline)) void handlePollFailure(uint8_t devIdx,
+                                                 uint32_t expectedGen,
+                                                 const LanConfig::DeviceConfig& dev,
+                                                 const char* errCode,
+                                                 uint32_t localIp,
+                                                 uint32_t subnetMask) {
     const uint32_t now = millis();
     bool emitPulse = false;
     bool shouldHeal = false;
@@ -320,12 +372,15 @@ void handlePollFailure(uint8_t devIdx,
     }
 
     if (emitPulse) {
-        char buf[256];
         const size_t len = LanConfig::serializeTelemetryOffline(
-            dev, now / 1000u, errCode, buf, sizeof(buf));
+            dev,
+            now / 1000u,
+            errCode,
+            g_taskWork.poll.telBuf,
+            sizeof(g_taskWork.poll.telBuf));
         if (len > 0u) {
             String topic = g_deviceId + "/lan/" + String(dev.sub_id) + "/telemetry";
-            enqueueMqtt(topic, buf, len);
+            enqueueMqtt(topic, g_taskWork.poll.telBuf, len);
         }
     }
 
@@ -344,9 +399,9 @@ void decodeEntry(const LanConfig::RegDef& reg,
     }
 }
 
-void pollSingleDevice(uint8_t devIdx,
-                      uint32_t expectedGen,
-                      const LanConfig::DeviceConfig& dev) {
+__attribute__((noinline)) void pollSingleDevice(uint8_t devIdx,
+                                                uint32_t expectedGen) {
+    const LanConfig::DeviceConfig& dev = g_taskWork.poll.devCopy;
     const uint32_t localIp = LanDiscovery::ipToHostOrder(WiFi.localIP());
     const uint32_t subnetMask = LanDiscovery::ipToHostOrder(WiFi.subnetMask());
 
@@ -363,17 +418,18 @@ void pollSingleDevice(uint8_t devIdx,
         return;
     }
 
-    LanModbusCodec::RegSpan spans[LanConfig::MAX_REGS_PER_DEVICE];
+    LanModbusCodec::RegSpan* spans = g_taskWork.poll.spans;
     for (uint8_t i = 0u; i < dev.reg_count; ++i) {
         spans[i].fc = dev.regs[i].fc;
         spans[i].addr = dev.regs[i].addr;
         spans[i].count = dev.regs[i].count;
     }
 
-    LanModbusCodec::DecodedValue values[LanConfig::MAX_REGS_PER_DEVICE];
-    bool hasValue[LanConfig::MAX_REGS_PER_DEVICE] = {false};
+    LanModbusCodec::DecodedValue* values = g_taskWork.poll.values;
+    bool* hasValue = g_taskWork.poll.hasValue;
+    memset(hasValue, 0, sizeof(g_taskWork.poll.hasValue));
 
-    uint16_t regBuf[LanModbusCodec::MAX_BATCH_REGS];
+    uint16_t* regBuf = g_taskWork.poll.regBuf;
     bool anyModbusOk = false;
     bool socketBroken = false;
     const char* fatalErr = nullptr;
@@ -471,12 +527,16 @@ void pollSingleDevice(uint8_t devIdx,
             xSemaphoreGive(g_mutex);
         }
 
-        char telBuf[LanConfig::MAX_TELEMETRY_BYTES + 1u];
         const size_t len = LanConfig::serializeTelemetryOnline(
-            dev, millis() / 1000u, values, hasValue, telBuf, sizeof(telBuf));
+            dev,
+            millis() / 1000u,
+            values,
+            hasValue,
+            g_taskWork.poll.telBuf,
+            sizeof(g_taskWork.poll.telBuf));
         if (len > 0u) {
             String topic = g_deviceId + "/lan/" + String(dev.sub_id) + "/telemetry";
-            enqueueMqtt(topic, telBuf, len);
+            enqueueMqtt(topic, g_taskWork.poll.telBuf, len);
         } else {
             LOG_WARN(MODULE_LAN, "%s telemetry exceeded 1024 B cap", dev.sub_id);
         }
@@ -490,7 +550,7 @@ void pollSingleDevice(uint8_t devIdx,
     }
 }
 
-void executePendingScan() {
+__attribute__((noinline)) void executePendingScan() {
     bool deep = false;
     char reqId[25] = {0};
 
@@ -509,70 +569,48 @@ void executePendingScan() {
 
     if (WiFi.status() != WL_CONNECTED) {
         enqueueDiscoveredStatus(reqId, "wifi_disconnected", 0u);
-        if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            g_scanInProgress = false;
-            xSemaphoreGive(g_mutex);
-        }
+        finishScanState(false, false, 0u);
         return;
     }
 
     const uint32_t localIp = LanDiscovery::ipToHostOrder(WiFi.localIP());
     const uint32_t subnetMask = LanDiscovery::ipToHostOrder(WiFi.subnetMask());
 
-    auto* found = new (std::nothrow)
-        LanConfig::DiscoveredDevice[LanConfig::MAX_DISCOVERED_DEVICES];
-    char* outBuf = new (std::nothrow) char[LanConfig::MAX_PAYLOAD_BYTES + 1u];
+    bool truncated = false;
+    uint32_t durationMs = 0u;
+    const uint8_t count =
+        LanDiscovery::runScan(deep,
+                              localIp,
+                              subnetMask,
+                              &g_txIdCounter,
+                              g_taskWork.scan.found,
+                              LanConfig::MAX_DISCOVERED_DEVICES,
+                              &truncated,
+                              &durationMs,
+                              &g_otaPaused);
 
-    if (found && outBuf) {
-        bool truncated = false;
-        uint32_t durationMs = 0u;
-        const uint8_t count =
-            LanDiscovery::runScan(deep,
-                                  localIp,
-                                  subnetMask,
-                                  &g_txIdCounter,
-                                  found,
-                                  LanConfig::MAX_DISCOVERED_DEVICES,
-                                  &truncated,
-                                  &durationMs,
-                                  &g_otaPaused);
+    char cidrBuf[24];
+    LanSecurity::formatSubnetCidr(localIp, subnetMask, cidrBuf, sizeof(cidrBuf));
 
-        char cidrBuf[24];
-        LanSecurity::formatSubnetCidr(localIp, subnetMask, cidrBuf, sizeof(cidrBuf));
-
-        const size_t len =
-            LanConfig::serializeDiscovered(g_deviceId.c_str(),
-                                           millis() / 1000u,
-                                           reqId,
-                                           "ok",
-                                           deep,
-                                           durationMs,
-                                           cidrBuf,
-                                           truncated,
-                                           found,
-                                           count,
-                                           0u,
-                                           outBuf,
-                                           LanConfig::MAX_PAYLOAD_BYTES + 1u);
-        if (len > 0u) {
-            enqueueMqtt(g_deviceId + "/lan/discovered", outBuf, len);
-        }
+    const size_t len =
+        LanConfig::serializeDiscovered(g_deviceId.c_str(),
+                                       millis() / 1000u,
+                                       reqId,
+                                       "ok",
+                                       deep,
+                                       durationMs,
+                                       cidrBuf,
+                                       truncated,
+                                       g_taskWork.scan.found,
+                                       count,
+                                       0u,
+                                       g_taskWork.scan.outBuf,
+                                       sizeof(g_taskWork.scan.outBuf));
+    if (len > 0u) {
+        enqueueMqtt(g_deviceId + "/lan/discovered", g_taskWork.scan.outBuf, len);
     }
 
-    delete[] found;
-    delete[] outBuf;
-
-    const uint32_t endMs = millis();
-    if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        g_scanInProgress = false;
-        g_hasAnyScan = true;
-        g_lastAnyScanEndMs = endMs;
-        if (deep) {
-            g_hasDeepScan = true;
-            g_lastDeepScanEndMs = endMs;
-        }
-        xSemaphoreGive(g_mutex);
-    }
+    finishScanState(true, deep, millis());
 }
 
 }  // namespace
@@ -709,6 +747,8 @@ bool LanGateway::handleCommand(const char* cmd,
                 }
             }
             xSemaphoreGive(g_mutex);
+        } else {
+            busy = true;
         }
 
         if (busy) {
@@ -740,24 +780,32 @@ bool LanGateway::handleCommand(const char* cmd,
             return true;
         }
 
-        const bool nvsOk = (parsed->device_count == 0u)
-                               ? eraseConfigFromNvs()
-                               : saveConfigToNvs(*parsed);
-        if (!nvsOk) {
-            enqueueConfigError("set", "nvs_error", "failed to save lan_cfg to NVS");
+        if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
             delete parsed;
+            LOG_WARN(MODULE_LAN, "set_lan_devices timed out acquiring g_mutex");
+            enqueueConfigError("set", "busy", "gateway mutex busy; retry");
             return true;
         }
 
-        if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        const bool nvsOk = (parsed->device_count == 0u)
+                               ? eraseConfigFromNvs()
+                               : saveConfigToNvs(*parsed);
+        uint8_t newCount = 0u;
+        if (nvsOk) {
             g_config = *parsed;
             ++g_configGen;
             resetRuntimeAll();
-            xSemaphoreGive(g_mutex);
+            newCount = g_config.device_count;
         }
+        xSemaphoreGive(g_mutex);
         delete parsed;
 
-        LOG_INFO(MODULE_LAN, "Updated LAN config (%u devices)", g_config.device_count);
+        if (!nvsOk) {
+            enqueueConfigError("set", "nvs_error", "failed to save lan_cfg to NVS");
+            return true;
+        }
+
+        LOG_INFO(MODULE_LAN, "Updated LAN config (%u devices)", newCount);
         enqueueConfigSnapshot("set");
         return true;
     }
@@ -768,15 +816,23 @@ bool LanGateway::handleCommand(const char* cmd,
     }
 
     if (strcmp(cmd, "clear_lan_devices") == 0) {
-        if (!eraseConfigFromNvs()) {
-            enqueueConfigError("cleared", "nvs_error", "failed to erase lan_cfg");
+        if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+            LOG_WARN(MODULE_LAN, "clear_lan_devices timed out acquiring g_mutex");
+            enqueueConfigError("cleared", "busy", "gateway mutex busy; retry");
             return true;
         }
-        if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+
+        const bool nvsOk = eraseConfigFromNvs();
+        if (nvsOk) {
             LanConfig::initEmpty(&g_config);
             ++g_configGen;
             resetRuntimeAll();
-            xSemaphoreGive(g_mutex);
+        }
+        xSemaphoreGive(g_mutex);
+
+        if (!nvsOk) {
+            enqueueConfigError("cleared", "nvs_error", "failed to erase lan_cfg");
+            return true;
         }
         LOG_INFO(MODULE_LAN, "Cleared LAN devices config");
         enqueueConfigSnapshot("cleared");
@@ -808,7 +864,7 @@ void LanGateway::runTaskLoop() {
             continue;
         }
 
-        if (g_scanPending) {
+        if (isScanPending()) {
             executePendingScan();
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -828,12 +884,11 @@ void LanGateway::runTaskLoop() {
         }
 
         for (uint8_t i = 0u; i < devCount; ++i) {
-            if (g_scanPending || isPausedForOta() || WiFi.status() != WL_CONNECTED) {
+            if (isScanPending() || isPausedForOta() || WiFi.status() != WL_CONNECTED) {
                 break;
             }
 
             bool due = false;
-            LanConfig::DeviceConfig devCopy;
             const uint32_t now = millis();
 
             if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -848,7 +903,7 @@ void LanGateway::runTaskLoop() {
                         static_cast<uint32_t>(effIntervalS) * 1000u;
                     if (!rt.hasPolled || (now - rt.lastPollMs) >= intervalMs) {
                         due = true;
-                        devCopy = g_config.devices[i];
+                        g_taskWork.poll.devCopy = g_config.devices[i];
                         g_runtime[i].hasPolled = true;
                         g_runtime[i].lastPollMs = now;
                     }
@@ -857,7 +912,7 @@ void LanGateway::runTaskLoop() {
             }
 
             if (due) {
-                pollSingleDevice(i, gen, devCopy);
+                pollSingleDevice(i, gen);
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
         }
