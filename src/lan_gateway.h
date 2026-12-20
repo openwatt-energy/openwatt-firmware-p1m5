@@ -14,7 +14,8 @@ public:
     static void loop();
 
     // Non-blocking (< 10 ms) MQTT command dispatcher for:
-    // lan_scan, set_lan_devices, get_lan_devices, clear_lan_devices.
+    // lan_scan, upsert_lan_device, delete_lan_device, set_lan_devices,
+    // get_lan_devices, clear_lan_devices.
     // Returns true if cmd was handled by LanGateway.
     static bool handleCommand(const char* cmd,
                               const String& rawPayload,

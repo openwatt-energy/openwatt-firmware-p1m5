@@ -64,7 +64,7 @@ bool isAllowedLanTarget(uint32_t targetIp, uint32_t localIp, uint32_t subnetMask
 }
 
 bool isAllowedPort(uint16_t port) {
-    return port == 502u || port >= 1024u;
+    return port == 80u || port == 502u || port >= 1024u;
 }
 
 bool parseIpv4(const char* str, uint32_t* outHostOrder) {
@@ -147,89 +147,35 @@ void formatSubnetCidr(uint32_t localIp, uint32_t subnetMask, char* buf, size_t b
              prefix);
 }
 
-bool isValidSubId(const char* s) {
+__attribute__((noinline)) bool checkCharset(const char* s,
+                                            size_t minLen,
+                                            size_t maxLen,
+                                            bool allowUpper,
+                                            const char* extra) {
     if (!s) {
         return false;
     }
     size_t len = 0u;
     for (; s[len] != '\0'; ++len) {
-        char c = s[len];
-        if (!isAsciiAlphaNum(c) && c != '_' && c != '-') {
+        if (len >= maxLen) {
             return false;
         }
-        if (len >= 32u) {
+        const char c = s[len];
+        const bool baseOk = allowUpper ? isAsciiAlphaNum(c) : isLowerAlphaNum(c);
+        if (!baseOk && (!extra || strchr(extra, c) == nullptr)) {
             return false;
         }
     }
-    return len >= 4u && len <= 32u;
+    return len >= minLen && len <= maxLen;
 }
 
-bool isValidAdapter(const char* s) {
-    if (!s) {
-        return false;
-    }
-    size_t len = 0u;
-    for (; s[len] != '\0'; ++len) {
-        char c = s[len];
-        if (!isLowerAlphaNum(c) && c != '_' && c != '-') {
-            return false;
-        }
-        if (len >= 24u) {
-            return false;
-        }
-    }
-    return len >= 2u && len <= 24u;
-}
-
-bool isValidSerial(const char* s) {
-    if (!s) {
-        return false;
-    }
-    size_t len = 0u;
-    for (; s[len] != '\0'; ++len) {
-        char c = s[len];
-        if (!isAsciiAlphaNum(c) && c != '_' && c != '-') {
-            return false;
-        }
-        if (len >= 20u) {
-            return false;
-        }
-    }
-    return len <= 20u;
-}
-
-bool isValidReqId(const char* s) {
-    if (!s) {
-        return false;
-    }
-    size_t len = 0u;
-    for (; s[len] != '\0'; ++len) {
-        char c = s[len];
-        if (!isAsciiAlphaNum(c) && c != '_' && c != '-') {
-            return false;
-        }
-        if (len >= 24u) {
-            return false;
-        }
-    }
-    return len >= 1u && len <= 24u;
-}
+bool isValidSubId(const char* s) { return checkCharset(s, 4u, 32u, true, "_-"); }
+bool isValidAdapter(const char* s) { return checkCharset(s, 2u, 24u, false, "_-"); }
+bool isValidSerial(const char* s) { return checkCharset(s, 0u, 20u, true, "_-"); }
+bool isValidReqId(const char* s) { return checkCharset(s, 1u, 24u, true, "_-"); }
 
 bool isValidRegKey(const char* s) {
-    if (!s || !isAsciiLower(s[0])) {
-        return false;
-    }
-    size_t len = 1u;
-    for (; s[len] != '\0'; ++len) {
-        char c = s[len];
-        if (!isLowerAlphaNum(c) && c != '_') {
-            return false;
-        }
-        if (len >= 23u) {
-            return false;
-        }
-    }
-    if (len < 1u || len > 23u) {
+    if (!s || !isAsciiLower(s[0]) || !checkCharset(s, 1u, 23u, false, "_")) {
         return false;
     }
 
@@ -243,5 +189,58 @@ bool isValidRegKey(const char* s) {
     }
     return true;
 }
+
+bool isValidHttpPath(const char* s) {
+    if (!s || s[0] != '/') {
+        return false;
+    }
+    size_t len = 1u;
+    char prev = '/';
+    for (; s[len] != '\0'; ++len) {
+        const char c = s[len];
+        if (len >= 65u) {
+            return false;
+        }
+        if (!isAsciiAlphaNum(c) && c != '/' && c != '_' && c != '.' && c != '-') {
+            return false;
+        }
+        if ((prev == '.' && c == '.') || (prev == '/' && c == '/')) {
+            return false;
+        }
+        prev = c;
+    }
+    return len >= 2u && len <= 65u;
+}
+
+bool isValidJsonPath(const char* s) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    size_t len = 0u;
+    size_t segCount = 1u;
+    size_t segLen = 0u;
+    for (; s[len] != '\0'; ++len) {
+        if (len >= 35u) {
+            return false;
+        }
+        const char c = s[len];
+        if (c == '.') {
+            if (segLen == 0u || segCount >= 6u) {
+                return false;
+            }
+            ++segCount;
+            segLen = 0u;
+        } else if (isAsciiAlphaNum(c) || c == '_' || c == '-') {
+            ++segLen;
+        } else {
+            return false;
+        }
+    }
+    return len >= 1u && len <= 35u && segLen > 0u;
+}
+
+bool isValidPartNumber(const char* s) { return checkCharset(s, 1u, 24u, true, "_.-"); }
+bool isValidFwVersion(const char* s) { return checkCharset(s, 1u, 32u, true, "_.+-"); }
+bool isValidModelName(const char* s) { return checkCharset(s, 1u, 32u, true, "_ .-"); }
 
 }  // namespace LanSecurity

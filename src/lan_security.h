@@ -14,7 +14,7 @@ bool isRfc1918(uint32_t ipHostOrder);
 // All IPv4 arguments are in host byte order (e.g. 192.168.1.42 == 0xC0A8012A).
 bool isAllowedLanTarget(uint32_t targetIp, uint32_t localIp, uint32_t subnetMask);
 
-// Port allowlist: 502 (Modbus TCP) or unprivileged 1024..65535.
+// Port allowlist: 80 (local HTTP), 502 (Modbus TCP), or unprivileged 1024..65535.
 bool isAllowedPort(uint16_t port);
 
 // Strict dotted-quad IPv4 parser -> host byte order.
@@ -35,6 +35,11 @@ bool isValidAdapter(const char* s);
 bool isValidSerial(const char* s);
 bool isValidReqId(const char* s);
 bool isValidRegKey(const char* s);
+bool isValidHttpPath(const char* s);
+bool isValidJsonPath(const char* s);
+bool isValidPartNumber(const char* s);
+bool isValidFwVersion(const char* s);
+bool isValidModelName(const char* s);
 
 }  // namespace LanSecurity
 
