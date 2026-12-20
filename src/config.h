@@ -21,7 +21,7 @@
 #endif
 
 // Firmware version (bump on release: minor = features, patch = fixes)
-#define FIRMWARE_VERSION_BASE "v1.1.0-rc1"
+#define FIRMWARE_VERSION_BASE "v1.1.0-rc2"
 
 #ifdef FIRMWARE_VERSION_SUFFIX
   #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_VERSION_SUFFIX
@@ -79,6 +79,7 @@
 #define NVS_KEY_REBOOT_COUNT "reboot_count"
 #define NVS_KEY_CREOS_KEY "creos_key"
 #define NVS_KEY_LAN_CONFIG "lan_cfg"
+#define NVS_KEY_LAN_SLOT_PREFIX "lan_d"
 
 // NVS namespace
 #define NVS_NAMESPACE "openwatt"

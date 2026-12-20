@@ -16,6 +16,11 @@ extern void test_speedwire_packet_and_reply_validation(void);
 extern void test_config_parse_valid_and_crc_roundtrip(void);
 extern void test_config_parse_validation_errors(void);
 extern void test_telemetry_and_config_serialization(void);
+extern void test_http_request_builder_and_security_validators(void);
+extern void test_http_response_header_parser(void);
+extern void test_http_filtered_extraction_tesla_soliseco_fronius(void);
+extern void test_http_discovery_parsers_tesla_soliseco_fronius_and_noise(void);
+extern void test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration(void);
 
 static void runLanGatewayTests(void) {
   RUN_TEST(test_modbus_build_read_fc03_fc04);
@@ -30,6 +35,11 @@ static void runLanGatewayTests(void) {
   RUN_TEST(test_config_parse_valid_and_crc_roundtrip);
   RUN_TEST(test_config_parse_validation_errors);
   RUN_TEST(test_telemetry_and_config_serialization);
+  RUN_TEST(test_http_request_builder_and_security_validators);
+  RUN_TEST(test_http_response_header_parser);
+  RUN_TEST(test_http_filtered_extraction_tesla_soliseco_fronius);
+  RUN_TEST(test_http_discovery_parsers_tesla_soliseco_fronius_and_noise);
+  RUN_TEST(test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration);
 }
 
 #ifdef ARDUINO

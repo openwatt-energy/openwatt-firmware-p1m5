@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "lan_config.h"
+#include "lan_http_codec.h"
 #include "lan_modbus_codec.h"
 #include "lan_security.h"
 #include "lan_speedwire_codec.h"
@@ -366,6 +367,7 @@ void test_security_rfc1918_and_subnet_validator(void) {
 }
 
 void test_security_port_allowlist_and_ipv4_helpers(void) {
+    TEST_ASSERT_TRUE(LanSecurity::isAllowedPort(80u));
     TEST_ASSERT_TRUE(LanSecurity::isAllowedPort(502u));
     TEST_ASSERT_TRUE(LanSecurity::isAllowedPort(1024u));
     TEST_ASSERT_TRUE(LanSecurity::isAllowedPort(1502u));
@@ -373,7 +375,9 @@ void test_security_port_allowlist_and_ipv4_helpers(void) {
 
     TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(0u));
     TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(22u));
-    TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(80u));
+    TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(53u));
+    TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(79u));
+    TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(81u));
     TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(443u));
     TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(501u));
     TEST_ASSERT_FALSE(LanSecurity::isAllowedPort(503u));
@@ -456,41 +460,46 @@ void test_config_parse_valid_and_crc_roundtrip(void) {
     auto res = LanConfig::parseSetLanDevices(
         json, strlen(json), kLocalIp, kSubnetMask24, &cfg);
     TEST_ASSERT_TRUE_MESSAGE(res.ok, res.detail);
-    TEST_ASSERT_EQUAL_UINT8(1u, cfg.device_count);
+    TEST_ASSERT_EQUAL_UINT8(1u, cfg.activeCount());
+    TEST_ASSERT_TRUE(cfg.active[0]);
     TEST_ASSERT_EQUAL_STRING("sma_3001234567", cfg.devices[0].sub_id);
     TEST_ASSERT_EQUAL_STRING("sma_modbus_tcp", cfg.devices[0].adapter);
     TEST_ASSERT_EQUAL_HEX32(0xC0A8012Au, cfg.devices[0].ip);
     TEST_ASSERT_EQUAL_UINT16(502u, cfg.devices[0].port);
-    TEST_ASSERT_EQUAL_UINT8(3u, cfg.devices[0].unit_id);
+    TEST_ASSERT_EQUAL_UINT8(3u, cfg.devices[0].modbus.unit_id);
     TEST_ASSERT_EQUAL_UINT16(15u, cfg.devices[0].interval_s);
     TEST_ASSERT_EQUAL_STRING("3001234567", cfg.devices[0].serial);
-    TEST_ASSERT_EQUAL_UINT8(3u, cfg.devices[0].reg_count);
-    TEST_ASSERT_EQUAL_UINT16(30775u, cfg.devices[0].regs[0].addr);
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.01f, cfg.devices[0].regs[2].scale);
+    TEST_ASSERT_EQUAL_UINT8(3u, cfg.devices[0].modbus.reg_count);
+    TEST_ASSERT_EQUAL_UINT16(30775u, cfg.devices[0].modbus.regs[0].addr);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.01f, cfg.devices[0].modbus.regs[2].scale);
 
-    // NVS binary blob validation round-trip
-    TEST_ASSERT_TRUE(LanConfig::validateBlob(&cfg));
+    // Per-slot NVS packed binary blob round-trip + CRC32 integrity
+    uint8_t blob[LanConfig::MAX_SLOT_BLOB_BYTES];
+    size_t blobLen = LanConfig::encodeSlotBlob(cfg.devices[0], blob, sizeof(blob));
+    TEST_ASSERT_TRUE(blobLen > 20u && blobLen < 400u);
+    LanConfig::DeviceConfig decoded;
+    TEST_ASSERT_TRUE(LanConfig::decodeSlotBlob(blob, blobLen, &decoded));
+    TEST_ASSERT_EQUAL_STRING("sma_3001234567", decoded.sub_id);
+    TEST_ASSERT_EQUAL_UINT16(30775u, decoded.modbus.regs[0].addr);
 
     // Bit-flip corruption must be caught by CRC32
-    LanConfig::GatewayConfig corrupt = cfg;
-    corrupt.devices[0].port ^= 1u;
-    TEST_ASSERT_FALSE(LanConfig::validateBlob(&corrupt));
+    blob[10] ^= 0x01u;
+    TEST_ASSERT_FALSE(LanConfig::decodeSlotBlob(blob, blobLen, &decoded));
+    blob[10] ^= 0x01u;
 
     // Bad magic or version rejected
-    corrupt = cfg;
-    corrupt.magic = 0xDEADBEEFu;
-    TEST_ASSERT_FALSE(LanConfig::validateBlob(&corrupt));
-    corrupt = cfg;
-    corrupt.version = 2u;
-    TEST_ASSERT_FALSE(LanConfig::validateBlob(&corrupt));
+    blob[0] ^= 0xFFu;
+    TEST_ASSERT_FALSE(LanConfig::decodeSlotBlob(blob, blobLen, &decoded));
+    blob[0] ^= 0xFFu;
+    blob[4] = 99u;
+    TEST_ASSERT_FALSE(LanConfig::decodeSlotBlob(blob, blobLen, &decoded));
 
     // Empty devices array clears config cleanly
     const char* emptyJson = "{\"cmd\":\"set_lan_devices\",\"devices\":[]}";
     res = LanConfig::parseSetLanDevices(
         emptyJson, strlen(emptyJson), kLocalIp, kSubnetMask24, &cfg);
     TEST_ASSERT_TRUE(res.ok);
-    TEST_ASSERT_EQUAL_UINT8(0u, cfg.device_count);
-    TEST_ASSERT_TRUE(LanConfig::validateBlob(&cfg));
+    TEST_ASSERT_EQUAL_UINT8(0u, cfg.activeCount());
 }
 
 void test_config_parse_validation_errors(void) {
@@ -518,10 +527,10 @@ void test_config_parse_validation_errors(void) {
     TEST_ASSERT_FALSE(res.ok);
     TEST_ASSERT_EQUAL_STRING("ip_not_allowed", res.errorCode);
 
-    // invalid_port (80)
+    // invalid_port (22 - SSH still blocked!)
     const char* badPort =
         "{\"cmd\":\"set_lan_devices\",\"devices\":[{\"sub_id\":\"dev_0001\","
-        "\"ip\":\"192.168.1.42\",\"port\":80,\"unit_id\":3,"
+        "\"ip\":\"192.168.1.42\",\"port\":22,\"unit_id\":3,"
         "\"regs\":[[4,30775,2,\"s32\",1,\"p\"]]}]}";
     res = LanConfig::parseSetLanDevices(
         badPort, strlen(badPort), kLocalIp, kSubnetMask24, &cfg);
@@ -600,16 +609,20 @@ void test_config_parse_validation_errors(void) {
     TEST_ASSERT_FALSE(res.ok);
     TEST_ASSERT_EQUAL_STRING("duplicate_sub_id", res.errorCode);
 
-    // too_many_devices (5)
-    const char* fiveDevs =
+    // too_many_devices (9 > MAX_DEVICES=8)
+    const char* nineDevs =
         "{\"cmd\":\"set_lan_devices\",\"devices\":["
         "{\"sub_id\":\"dev_0001\",\"ip\":\"192.168.1.41\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
         "{\"sub_id\":\"dev_0002\",\"ip\":\"192.168.1.42\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
         "{\"sub_id\":\"dev_0003\",\"ip\":\"192.168.1.43\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
         "{\"sub_id\":\"dev_0004\",\"ip\":\"192.168.1.44\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
-        "{\"sub_id\":\"dev_0005\",\"ip\":\"192.168.1.45\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]}]}";
+        "{\"sub_id\":\"dev_0005\",\"ip\":\"192.168.1.45\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
+        "{\"sub_id\":\"dev_0006\",\"ip\":\"192.168.1.46\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
+        "{\"sub_id\":\"dev_0007\",\"ip\":\"192.168.1.47\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
+        "{\"sub_id\":\"dev_0008\",\"ip\":\"192.168.1.48\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]},"
+        "{\"sub_id\":\"dev_0009\",\"ip\":\"192.168.1.49\",\"unit_id\":3,\"regs\":[[4,1,1,\"u16\",1,\"a\"]]}]}";
     res = LanConfig::parseSetLanDevices(
-        fiveDevs, strlen(fiveDevs), kLocalIp, kSubnetMask24, &cfg);
+        nineDevs, strlen(nineDevs), kLocalIp, kSubnetMask24, &cfg);
     TEST_ASSERT_FALSE(res.ok);
     TEST_ASSERT_EQUAL_STRING("too_many_devices", res.errorCode);
 
@@ -842,11 +855,11 @@ void test_telemetry_and_config_serialization(void) {
     auto fullRes = LanConfig::parseSetLanDevices(
         bigJson, pos, kLocalIp, kSubnetMask24, &fullCfg);
     TEST_ASSERT_TRUE_MESSAGE(fullRes.ok, fullRes.detail);
-    TEST_ASSERT_EQUAL_UINT8(4u, fullCfg.device_count);
-    TEST_ASSERT_EQUAL_UINT8(16u, fullCfg.devices[3].reg_count);
-    TEST_ASSERT_TRUE(LanConfig::validateBlob(&fullCfg));
+    TEST_ASSERT_EQUAL_UINT8(4u, fullCfg.activeCount());
+    TEST_ASSERT_EQUAL_UINT8(16u, fullCfg.devices[3].modbus.reg_count);
+    TEST_ASSERT_TRUE(LanConfig::validateDeviceConfig(&fullCfg.devices[3]));
 
-    const uint16_t zeroFails[LanConfig::MAX_DEVICES] = {0u, 0u, 0u, 0u};
+    const uint16_t zeroFails[LanConfig::MAX_DEVICES] = {0u};
     len = LanConfig::serializeConfigSnapshot(
         fullCfg, zeroFails, "P1000001", 123800u, 90000u, "get", buf, sizeof(buf));
     TEST_ASSERT_TRUE(len > 0u);
@@ -854,4 +867,491 @@ void test_telemetry_and_config_serialization(void) {
     doc.clear();
     TEST_ASSERT_FALSE(deserializeJson(doc, buf));
     TEST_ASSERT_EQUAL_UINT32(4u, doc["count"].as<uint32_t>());
+}
+
+// ============================================================================
+// 6. Phase 2A: Local HTTP/1.0 GET Codec, 6144 B Filtered JSON, Discovery & CRUD
+// ============================================================================
+
+void test_http_request_builder_and_security_validators(void) {
+    // Valid HTTP paths
+    TEST_ASSERT_TRUE(LanSecurity::isValidHttpPath("/readings"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidHttpPath("/api/1/vitals"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidHttpPath("/solar_api/v1/GetPowerFlowRealtimeData.fcgi"));
+
+    // Malicious / invalid HTTP paths
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath(nullptr));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath(""));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("api/1/vitals"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/../etc/passwd"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api//vitals"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/1/vitals?token=abc"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/1/vitals#frag"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/%2e%2e"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/user@host"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/bad space"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidHttpPath("/api/bad\r\nHost:evil"));
+
+    // JSON dot paths
+    TEST_ASSERT_TRUE(LanSecurity::isValidJsonPath("contactor_closed"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidJsonPath("Body.Data.Site.P_PV"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidJsonPath("a.b.c.d.e.f"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath(""));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath(".lead"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath("trail."));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath("a..b"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath("items[0].w"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidJsonPath("a.b.c.d.e.f.g"));
+
+    // Metadata sanitizers
+    TEST_ASSERT_TRUE(LanSecurity::isValidPartNumber("1529455-02-D"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidPartNumber("bad part"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidFwVersion("24.36.0+g529f6d73377a"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidFwVersion("v5.1.0-rc1-201"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidFwVersion("bad\nfw"));
+    TEST_ASSERT_TRUE(LanSecurity::isValidModelName("1P_Intraheat"));
+    TEST_ASSERT_FALSE(LanSecurity::isValidModelName("bad$model"));
+
+    // Request builder: port 80 omits :80, custom port includes :port, strictly GET HTTP/1.0
+    char req[256];
+    size_t n = LanHttpCodec::buildGetRequest("/api/1/vitals", "10.13.20.30", 80u, req, sizeof(req));
+    TEST_ASSERT_TRUE(n > 0u);
+    TEST_ASSERT_EQUAL_STRING(
+        "GET /api/1/vitals HTTP/1.0\r\n"
+        "Host: 10.13.20.30\r\n"
+        "Accept: application/json\r\n"
+        "Connection: close\r\n\r\n",
+        req);
+
+    n = LanHttpCodec::buildGetRequest("/readings", "10.13.20.109", 8080u, req, sizeof(req));
+    TEST_ASSERT_TRUE(n > 0u);
+    TEST_ASSERT_NOT_NULL(strstr(req, "Host: 10.13.20.109:8080\r\n"));
+
+    // Reject disallowed port or invalid path
+    TEST_ASSERT_EQUAL_UINT32(0u, LanHttpCodec::buildGetRequest("/readings", "10.13.20.109", 443u, req, sizeof(req)));
+    TEST_ASSERT_EQUAL_UINT32(0u, LanHttpCodec::buildGetRequest("/../etc", "10.13.20.109", 80u, req, sizeof(req)));
+}
+
+void test_http_response_header_parser(void) {
+    // 200 OK HTTP/1.1 with Content-Length: 4091 (live SolisEco size!)
+    const char* okSolis =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 4091\r\n"
+        "Connection: close\r\n\r\n";
+    auto h = LanHttpCodec::parseResponseHeaders(okSolis, strlen(okSolis));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok), static_cast<uint8_t>(h.status));
+    TEST_ASSERT_EQUAL_UINT16(200u, h.httpCode);
+    TEST_ASSERT_TRUE(h.hasContentLength);
+    TEST_ASSERT_EQUAL_UINT32(4091u, h.contentLength);
+
+    // Exact boundary 6144 B accepted; 6145 B rejected as TooLarge
+    const char* okMax = "HTTP/1.0 200 OK\r\ncontent-length: 6144\r\n\r\n";
+    h = LanHttpCodec::parseResponseHeaders(okMax, strlen(okMax));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok), static_cast<uint8_t>(h.status));
+
+    const char* tooBig = "HTTP/1.1 200 OK\r\nContent-Length: 6145\r\n\r\n";
+    h = LanHttpCodec::parseResponseHeaders(tooBig, strlen(tooBig));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::TooLarge), static_cast<uint8_t>(h.status));
+
+    // 3xx redirects strictly rejected (SSRF protection)
+    const char* redirs[4] = {
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: http://169.254.169.254/\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: https://evil.test/\r\n\r\n",
+        "HTTP/1.1 307 Temporary Redirect\r\n\r\n",
+        "HTTP/1.1 308 Permanent Redirect\r\n\r\n",
+    };
+    for (int i = 0; i < 4; ++i) {
+        h = LanHttpCodec::parseResponseHeaders(redirs[i], strlen(redirs[i]));
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Redirect), static_cast<uint8_t>(h.status));
+    }
+
+    // 404 / 500 -> HttpError
+    const char* notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    h = LanHttpCodec::parseResponseHeaders(notFound, strlen(notFound));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError), static_cast<uint8_t>(h.status));
+
+    // Transfer-Encoding: chunked rejected (case-insensitive)
+    const char* chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, Chunked\r\n\r\n";
+    h = LanHttpCodec::parseResponseHeaders(chunked, strlen(chunked));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError), static_cast<uint8_t>(h.status));
+    TEST_ASSERT_TRUE(h.isChunked);
+}
+
+void test_http_filtered_extraction_tesla_soliseco_fronius(void) {
+    // 1. Tesla Wall Connector Gen 3: 2 endpoints (/api/1/vitals + /api/1/lifetime)
+    const char* twcCfgJson =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{"
+        "\"sub_id\":\"twc3_PGT12345678901\","
+        "\"proto\":\"http_json\","
+        "\"adapter\":\"tesla_wc3_http\","
+        "\"ip\":\"192.168.1.30\","
+        "\"port\":80,"
+        "\"interval_s\":15,"
+        "\"serial\":\"PGT12345678901\","
+        "\"endpoints\":[\"/api/1/vitals\",\"/api/1/lifetime\"],"
+        "\"fields\":["
+        "[0,\"contactor_closed\",\"bool\",1,\"contactor_closed\"],"
+        "[0,\"vehicle_connected\",\"bool\",1,\"vehicle_connected\"],"
+        "[0,\"grid_v\",\"num\",1,\"grid_v\"],"
+        "[0,\"vehicle_current_a\",\"num\",1,\"vehicle_current_a\"],"
+        "[0,\"evse_state\",\"num\",1,\"evse_state\"],"
+        "[1,\"energy_wh\",\"num\",1,\"total_wh\"]"
+        "]}}";
+    LanConfig::DeviceConfig twcDev;
+    auto res = LanConfig::parseUpsertLanDevice(
+        twcCfgJson, strlen(twcCfgJson), kLocalIp, kSubnetMask24, &twcDev);
+    TEST_ASSERT_TRUE_MESSAGE(res.ok, res.detail);
+
+    const char* vitals =
+        "{\"contactor_closed\":true,\"vehicle_connected\":true,\"session_s\":1234,"
+        "\"grid_v\":234.5,\"grid_hz\":50.01,\"vehicle_current_a\":16.0,"
+        "\"currentA_a\":16.1,\"evse_state\":11,\"handle_temp_c\":28.4}";
+    const char* lifetime =
+        "{\"contactor_cycles\":42,\"charge_starts\":40,\"energy_wh\":1254300,"
+        "\"uptime_s\":999999}";
+
+    LanHttpCodec::ExtractedValue vals[LanConfig::MAX_HTTP_FIELDS];
+    bool hasVal[LanConfig::MAX_HTTP_FIELDS] = {false};
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            vitals, strlen(vitals), 0u, twcDev.http.fields, twcDev.http.field_count, vals, hasVal)));
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            lifetime, strlen(lifetime), 1u, twcDev.http.fields, twcDev.http.field_count, vals, hasVal)));
+
+    char outBuf[LanConfig::MAX_TELEMETRY_BYTES + 1u];
+    size_t len = LanConfig::serializeTelemetryHttpOnline(
+        twcDev, 5000u, vals, hasVal, outBuf, sizeof(outBuf));
+    TEST_ASSERT_TRUE(len > 0u && len <= LanConfig::MAX_TELEMETRY_BYTES);
+
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, outBuf));
+    TEST_ASSERT_TRUE(doc["online"].as<bool>());
+    TEST_ASSERT_TRUE(doc["contactor_closed"].as<bool>());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 234.5f, doc["grid_v"].as<float>());
+    TEST_ASSERT_EQUAL_INT32(11, doc["evse_state"].as<int32_t>());
+    TEST_ASSERT_EQUAL_UINT64(1254300ULL, doc["total_wh"].as<uint64_t>());
+
+    // 2. SolisEco Boiler: realistic > 4091 B GET /readings payload filtered cleanly
+    char solBody[4500];
+    size_t p = static_cast<size_t>(snprintf(
+        solBody,
+        sizeof(solBody),
+        "{\"soliseco_model\":\"1P_Intraheat\",\"serial_number\":\"6CC84019B7A8\","
+        "\"version\":\"v5.1.0-rc1-201\",\"powerTotal\":1450,\"power_percentage\":72,"
+        "\"current_temperature\":54.25,\"boiler_saturated\":0,\"state\":\"HEATING\","
+        "\"boost\":\"DISABLED\""));
+    for (int i = 0; i < 200 && p < 4100u; ++i) {
+        p += static_cast<size_t>(snprintf(
+            solBody + p, sizeof(solBody) - p, ",\"unused_metric_%03d\":12345.6789", i));
+    }
+    p += static_cast<size_t>(snprintf(solBody + p, sizeof(solBody) - p, "}"));
+    TEST_ASSERT_TRUE(p >= 4091u && p <= LanHttpCodec::MAX_HTTP_BODY_BYTES);
+
+    const char* solCfgJson =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{"
+        "\"sub_id\":\"soliseco_6CC84019B7A8\",\"proto\":\"http_json\","
+        "\"adapter\":\"soliseco_boiler_http\",\"ip\":\"192.168.1.109\",\"port\":80,"
+        "\"endpoints\":[\"/readings\"],"
+        "\"fields\":["
+        "[0,\"powerTotal\",\"num\",1,\"power_w\"],"
+        "[0,\"current_temperature\",\"num\",1,\"temp_c\"],"
+        "[0,\"boiler_saturated\",\"num\",1,\"saturated\"],"
+        "[0,\"state\",\"str\",1,\"state\"],"
+        "[0,\"boost\",\"str\",1,\"boost\"]"
+        "]}}";
+    LanConfig::DeviceConfig solDev;
+    res = LanConfig::parseUpsertLanDevice(
+        solCfgJson, strlen(solCfgJson), kLocalIp, kSubnetMask24, &solDev);
+    TEST_ASSERT_TRUE_MESSAGE(res.ok, res.detail);
+
+    memset(hasVal, 0, sizeof(hasVal));
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            solBody, p, 0u, solDev.http.fields, solDev.http.field_count, vals, hasVal)));
+    len = LanConfig::serializeTelemetryHttpOnline(
+        solDev, 5001u, vals, hasVal, outBuf, sizeof(outBuf));
+    TEST_ASSERT_TRUE(len > 0u);
+    doc.clear();
+    TEST_ASSERT_FALSE(deserializeJson(doc, outBuf));
+    TEST_ASSERT_EQUAL_INT32(1450, doc["power_w"].as<int32_t>());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 54.25f, doc["temp_c"].as<float>());
+    TEST_ASSERT_EQUAL_STRING("HEATING", doc["state"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("DISABLED", doc["boost"].as<const char*>());
+
+    // 3. Fronius nested dot-path with nighttime null ("P_PV": null -> omitted cleanly)
+    const char* frCfgJson =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{"
+        "\"sub_id\":\"fronius_0001\",\"proto\":\"http_json\","
+        "\"adapter\":\"fronius_solar_api\",\"ip\":\"192.168.1.40\",\"port\":80,"
+        "\"endpoints\":[\"/solar_api/v1/GetPowerFlowRealtimeData.fcgi\"],"
+        "\"fields\":["
+        "[0,\"Body.Data.Site.P_PV\",\"num\",1,\"ac_power_w\"],"
+        "[0,\"Body.Data.Site.E_Day\",\"num\",0.001,\"daily_yield_kwh\"]"
+        "]}}";
+    LanConfig::DeviceConfig frDev;
+    res = LanConfig::parseUpsertLanDevice(
+        frCfgJson, strlen(frCfgJson), kLocalIp, kSubnetMask24, &frDev);
+    TEST_ASSERT_TRUE_MESSAGE(res.ok, res.detail);
+
+    const char* frNight = "{\"Body\":{\"Data\":{\"Site\":{\"P_PV\":null,\"E_Day\":12450}}}}";
+    memset(hasVal, 0, sizeof(hasVal));
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            frNight, strlen(frNight), 0u, frDev.http.fields, frDev.http.field_count, vals, hasVal)));
+    TEST_ASSERT_FALSE(hasVal[0]);
+    TEST_ASSERT_TRUE(hasVal[1]);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 12.45f, static_cast<float>(vals[1].fVal));
+
+    // Reject non-object JSON & excessive nesting (> 6)
+    const char* arrJson = "[1,2,3]";
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::JsonError),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            arrJson, strlen(arrJson), 0u, frDev.http.fields, frDev.http.field_count, vals, hasVal)));
+    const char* deepJson = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":1}}}}}}}";
+    TEST_ASSERT_EQUAL_UINT8(
+        static_cast<uint8_t>(LanHttpCodec::Status::JsonError),
+        static_cast<uint8_t>(LanHttpCodec::extractEndpointFields(
+            deepJson, strlen(deepJson), 0u, frDev.http.fields, frDev.http.field_count, vals, hasVal)));
+}
+
+void test_http_discovery_parsers_tesla_soliseco_fronius_and_noise(void) {
+    // Tesla WC3 /api/1/version
+    const char* twcVer =
+        "{\"firmware_version\":\"24.36.0+g529f6d73377a\","
+        "\"part_number\":\"1529455-02-D\",\"serial_number\":\"PGT12345678901\"}";
+    LanHttpCodec::TeslaVersionInfo twc;
+    TEST_ASSERT_TRUE(LanHttpCodec::parseTeslaVersionJson(twcVer, strlen(twcVer), &twc));
+    TEST_ASSERT_EQUAL_STRING("1529455-02-D", twc.part_number);
+    TEST_ASSERT_EQUAL_STRING("PGT12345678901", twc.serial);
+    TEST_ASSERT_EQUAL_STRING("24.36.0+g529f6d73377a", twc.fw_version);
+
+    // SolisEco /readings (4091+ B)
+    char solBody[4500];
+    size_t p = static_cast<size_t>(snprintf(
+        solBody,
+        sizeof(solBody),
+        "{\"soliseco_model\":\"1P_Intraheat\",\"serial_number\":\"6CC84019B7A8\","
+        "\"version\":\"v5.1.0-rc1-201\""));
+    for (int i = 0; i < 400 && p < 4100u; ++i) {
+        p += static_cast<size_t>(snprintf(solBody + p, sizeof(solBody) - p, ",\"pad_%03d\":%d", i, i));
+    }
+    p += static_cast<size_t>(snprintf(solBody + p, sizeof(solBody) - p, "}"));
+    LanHttpCodec::SolisEcoReadingsInfo sol;
+    TEST_ASSERT_TRUE(LanHttpCodec::parseSolisEcoReadingsJson(solBody, p, &sol));
+    TEST_ASSERT_EQUAL_STRING("1P_Intraheat", sol.model_name);
+    TEST_ASSERT_EQUAL_STRING("6CC84019B7A8", sol.serial);
+    TEST_ASSERT_EQUAL_STRING("v5.1.0-rc1-201", sol.fw_version);
+
+    // Fronius /solar_api/GetAPIVersion.cgi
+    const char* frVer =
+        "{\"APIVersion\":1,\"BaseURL\":\"/solar_api/v1/\",\"CompatibilityRange\":\"1.5-18\"}";
+    LanHttpCodec::FroniusVersionInfo fr;
+    TEST_ASSERT_TRUE(LanHttpCodec::parseFroniusVersionJson(frVer, strlen(frVer), &fr));
+    TEST_ASSERT_EQUAL_UINT32(1u, fr.api_version);
+    TEST_ASSERT_EQUAL_STRING("1.5-18", fr.fw_version);
+
+    // Noise suppression: router HTML & unrelated JSON rejected by all 3
+    LanHttpCodec::TeslaVersionInfo twcTmp;
+    LanHttpCodec::SolisEcoReadingsInfo solTmp;
+    LanHttpCodec::FroniusVersionInfo frTmp;
+    const char* html = "<html><body>Router Admin</body></html>";
+    const char* noise = "{\"status\":\"ok\",\"version\":\"1.0\"}";
+    TEST_ASSERT_FALSE(LanHttpCodec::parseTeslaVersionJson(html, strlen(html), &twcTmp));
+    TEST_ASSERT_FALSE(LanHttpCodec::parseSolisEcoReadingsJson(html, strlen(html), &solTmp));
+    TEST_ASSERT_FALSE(LanHttpCodec::parseFroniusVersionJson(html, strlen(html), &frTmp));
+    TEST_ASSERT_FALSE(LanHttpCodec::parseTeslaVersionJson(noise, strlen(noise), &twcTmp));
+    TEST_ASSERT_FALSE(LanHttpCodec::parseSolisEcoReadingsJson(noise, strlen(noise), &solTmp));
+    TEST_ASSERT_FALSE(LanHttpCodec::parseFroniusVersionJson(noise, strlen(noise), &frTmp));
+
+    // Serialize discovered HTTP devices
+    LanConfig::DiscoveredDevice found[3];
+    memset(found, 0, sizeof(found));
+    found[0].ip = 0x0A0D141Eu;  // 10.13.20.30
+    found[0].port = 80u;
+    found[0].http = true;
+    snprintf(found[0].proto, sizeof(found[0].proto), "tesla_wc3");
+    snprintf(found[0].serial, sizeof(found[0].serial), "%s", twc.serial);
+    snprintf(found[0].part_number, sizeof(found[0].part_number), "%s", twc.part_number);
+    snprintf(found[0].fw_version, sizeof(found[0].fw_version), "%s", twc.fw_version);
+
+    found[1].ip = 0x0A0D146Du;  // 10.13.20.109
+    found[1].port = 80u;
+    found[1].http = true;
+    snprintf(found[1].proto, sizeof(found[1].proto), "soliseco");
+    snprintf(found[1].model_name, sizeof(found[1].model_name), "%s", sol.model_name);
+    snprintf(found[1].serial, sizeof(found[1].serial), "%s", sol.serial);
+    snprintf(found[1].fw_version, sizeof(found[1].fw_version), "%s", sol.fw_version);
+
+    found[2].ip = 0x0A0D1428u;  // 10.13.20.40
+    found[2].port = 80u;
+    found[2].http = true;
+    found[2].has_api_version = true;
+    found[2].api_version = fr.api_version;
+    snprintf(found[2].proto, sizeof(found[2].proto), "fronius");
+    snprintf(found[2].fw_version, sizeof(found[2].fw_version), "%s", fr.fw_version);
+
+    char outBuf[LanConfig::MAX_PAYLOAD_BYTES + 1u];
+    size_t len = LanConfig::serializeDiscovered(
+        "P1850D1C", 1000u, "http_1", "ok", true, 24000u,
+        "10.13.20.0/24", false, found, 3u, 0u, outBuf, sizeof(outBuf));
+    TEST_ASSERT_TRUE(len > 0u);
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, outBuf));
+    TEST_ASSERT_EQUAL_UINT32(3u, doc["devices"].size());
+    TEST_ASSERT_EQUAL_STRING("tesla_wc3", doc["devices"][0]["proto"].as<const char*>());
+    TEST_ASSERT_TRUE(doc["devices"][0]["http"].as<bool>());
+    TEST_ASSERT_EQUAL_STRING("1529455-02-D", doc["devices"][0]["part_number"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("soliseco", doc["devices"][1]["proto"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("1P_Intraheat", doc["devices"][1]["model_name"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("6CC84019B7A8", doc["devices"][1]["serial"].as<const char*>());
+    TEST_ASSERT_EQUAL_STRING("fronius", doc["devices"][2]["proto"].as<const char*>());
+    TEST_ASSERT_EQUAL_UINT32(1u, doc["devices"][2]["api_version"].as<uint32_t>());
+}
+
+void test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration(void) {
+    // 1. Test 8 mixed Modbus + HTTP devices fit comfortably in <= 6000 B total packed NVS
+    LanConfig::GatewayConfig cfg;
+    LanConfig::initEmpty(&cfg);
+    size_t totalNvsBytes = 0u;
+    uint8_t blob[LanConfig::MAX_SLOT_BLOB_BYTES];
+
+    for (uint8_t s = 0u; s < LanConfig::MAX_DEVICES; ++s) {
+        char cmdBuf[768];
+        if (s % 2u == 0u) {
+            snprintf(cmdBuf,
+                     sizeof(cmdBuf),
+                     "{\"cmd\":\"upsert_lan_device\",\"device\":{"
+                     "\"sub_id\":\"twc3_dev_%02u\",\"proto\":\"http_json\","
+                     "\"adapter\":\"tesla_wc3_http\",\"ip\":\"192.168.1.%u\",\"port\":80,"
+                     "\"endpoints\":[\"/api/1/vitals\",\"/api/1/lifetime\"],"
+                     "\"fields\":["
+                     "[0,\"contactor_closed\",\"bool\",1,\"contactor_closed\"],"
+                     "[0,\"grid_v\",\"num\",1,\"grid_v\"],"
+                     "[1,\"energy_wh\",\"num\",1,\"total_wh\"]"
+                     "]}}",
+                     s,
+                     30u + s);
+        } else {
+            snprintf(cmdBuf,
+                     sizeof(cmdBuf),
+                     "{\"cmd\":\"upsert_lan_device\",\"device\":{"
+                     "\"sub_id\":\"sma_dev_%02u\",\"proto\":\"modbus_tcp\","
+                     "\"adapter\":\"sma_modbus_tcp\",\"ip\":\"192.168.1.%u\",\"port\":502,"
+                     "\"unit_id\":3,\"regs\":[[4,30775,2,\"s32\",1,\"ac_power_w\"]]"
+                     "}}",
+                     s,
+                     30u + s);
+        }
+        LanConfig::DeviceConfig dev;
+        auto res = LanConfig::parseUpsertLanDevice(
+            cmdBuf, strlen(cmdBuf), kLocalIp, kSubnetMask24, &dev);
+        TEST_ASSERT_TRUE_MESSAGE(res.ok, res.detail);
+
+        size_t blen = LanConfig::encodeSlotBlob(dev, blob, sizeof(blob));
+        TEST_ASSERT_TRUE(blen > 20u && blen < 1150u);
+        totalNvsBytes += blen;
+
+        LanConfig::DeviceConfig roundtrip;
+        TEST_ASSERT_TRUE(LanConfig::decodeSlotBlob(blob, blen, &roundtrip));
+        TEST_ASSERT_EQUAL_STRING(dev.sub_id, roundtrip.sub_id);
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(dev.proto), static_cast<uint8_t>(roundtrip.proto));
+
+        cfg.active[s] = true;
+        cfg.devices[s] = roundtrip;
+    }
+    TEST_ASSERT_EQUAL_UINT8(8u, cfg.activeCount());
+    TEST_ASSERT_TRUE(totalNvsBytes <= 6000u);
+    TEST_ASSERT_EQUAL_INT(-1, cfg.findFirstFreeSlot());
+    TEST_ASSERT_EQUAL_INT(2, cfg.findSlotBySubId("twc3_dev_02"));
+
+    // 2. delete_lan_device parsing
+    char delSub[33] = {0};
+    const char* delOk = "{\"cmd\":\"delete_lan_device\",\"sub_id\":\"twc3_dev_02\"}";
+    auto dres = LanConfig::parseDeleteLanDevice(delOk, strlen(delOk), delSub, sizeof(delSub));
+    TEST_ASSERT_TRUE(dres.ok);
+    TEST_ASSERT_EQUAL_STRING("twc3_dev_02", delSub);
+
+    const char* delBad = "{\"cmd\":\"delete_lan_device\",\"sub_id\":\"x\"}";
+    dres = LanConfig::parseDeleteLanDevice(delBad, strlen(delBad), delSub, sizeof(delSub));
+    TEST_ASSERT_FALSE(dres.ok);
+    TEST_ASSERT_EQUAL_STRING("invalid_sub_id", dres.errorCode);
+
+    // 3. HTTP config validation errors
+    LanConfig::DeviceConfig badDev;
+    const char* badProto =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{\"sub_id\":\"dev_0001\","
+        "\"proto\":\"ftp\",\"ip\":\"192.168.1.30\"}}";
+    TEST_ASSERT_EQUAL_STRING(
+        "invalid_proto",
+        LanConfig::parseUpsertLanDevice(badProto, strlen(badProto), kLocalIp, kSubnetMask24, &badDev).errorCode);
+
+    const char* badEp =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{\"sub_id\":\"dev_0001\","
+        "\"proto\":\"http_json\",\"ip\":\"192.168.1.30\",\"endpoints\":[\"/bad?q=1\"],"
+        "\"fields\":[[0,\"a\",\"num\",1,\"a\"]]}}";
+    TEST_ASSERT_EQUAL_STRING(
+        "invalid_endpoint",
+        LanConfig::parseUpsertLanDevice(badEp, strlen(badEp), kLocalIp, kSubnetMask24, &badDev).errorCode);
+
+    const char* badEpIdx =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{\"sub_id\":\"dev_0001\","
+        "\"proto\":\"http_json\",\"ip\":\"192.168.1.30\",\"endpoints\":[\"/readings\"],"
+        "\"fields\":[[1,\"a\",\"num\",1,\"a\"]]}}";
+    TEST_ASSERT_EQUAL_STRING(
+        "invalid_endpoint_idx",
+        LanConfig::parseUpsertLanDevice(badEpIdx, strlen(badEpIdx), kLocalIp, kSubnetMask24, &badDev).errorCode);
+
+    const char* badBoolScale =
+        "{\"cmd\":\"upsert_lan_device\",\"device\":{\"sub_id\":\"dev_0001\","
+        "\"proto\":\"http_json\",\"ip\":\"192.168.1.30\",\"endpoints\":[\"/readings\"],"
+        "\"fields\":[[0,\"flag\",\"bool\",2,\"flag\"]]}}";
+    TEST_ASSERT_EQUAL_STRING(
+        "invalid_scale",
+        LanConfig::parseUpsertLanDevice(badBoolScale, strlen(badBoolScale), kLocalIp, kSubnetMask24, &badDev).errorCode);
+
+    // 4. Legacy v1.1.0-rc1 "lan_cfg" automatic migration
+    LanConfig::LegacyGatewayConfigV1 leg;
+    memset(&leg, 0, sizeof(leg));
+    leg.magic = LanConfig::LEGACY_CONFIG_MAGIC;
+    leg.version = LanConfig::LEGACY_CONFIG_VERSION;
+    leg.device_count = 1u;
+    leg.devices[0].ip = 0xC0A8012Au;
+    leg.devices[0].port = 502u;
+    leg.devices[0].interval_s = 15u;
+    leg.devices[0].unit_id = 3u;
+    leg.devices[0].reg_count = 1u;
+    snprintf(leg.devices[0].sub_id, sizeof(leg.devices[0].sub_id), "sma_3001234567");
+    snprintf(leg.devices[0].adapter, sizeof(leg.devices[0].adapter), "sma_modbus_tcp");
+    snprintf(leg.devices[0].serial, sizeof(leg.devices[0].serial), "3001234567");
+    leg.devices[0].regs[0].fc = 4u;
+    leg.devices[0].regs[0].addr = 30775u;
+    leg.devices[0].regs[0].count = 2u;
+    leg.devices[0].regs[0].type = static_cast<uint8_t>(LanModbusCodec::RegType::S32);
+    leg.devices[0].regs[0].scale = 1.0f;
+    snprintf(leg.devices[0].regs[0].key, sizeof(leg.devices[0].regs[0].key), "ac_power_w");
+    leg.crc32 = LanConfig::computeCrc32(
+        reinterpret_cast<const uint8_t*>(&leg),
+        offsetof(LanConfig::LegacyGatewayConfigV1, crc32));
+
+    LanConfig::GatewayConfig migrated;
+    TEST_ASSERT_TRUE(LanConfig::migrateLegacyV1Blob(
+        reinterpret_cast<const uint8_t*>(&leg), sizeof(leg), &migrated));
+    TEST_ASSERT_EQUAL_UINT8(1u, migrated.activeCount());
+    TEST_ASSERT_TRUE(migrated.active[0]);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanConfig::Proto::ModbusTcp),
+                            static_cast<uint8_t>(migrated.devices[0].proto));
+    TEST_ASSERT_EQUAL_STRING("sma_3001234567", migrated.devices[0].sub_id);
+
+    // Corrupt legacy CRC rejected cleanly
+    leg.crc32 ^= 1u;
+    TEST_ASSERT_FALSE(LanConfig::migrateLegacyV1Blob(
+        reinterpret_cast<const uint8_t*>(&leg), sizeof(leg), &migrated));
 }

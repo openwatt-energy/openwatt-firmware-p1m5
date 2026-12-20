@@ -4,6 +4,7 @@
 #include <WiFiUdp.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <mdns.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -103,7 +104,54 @@ void sendSpeedwireProbe(WiFiUDP& udp) {
     }
 }
 
+void queryMdnsService(const char* service,
+                      uint32_t timeoutMs,
+                      uint32_t localIp,
+                      uint32_t subnetMask,
+                      uint32_t* outIps,
+                      uint8_t maxIps,
+                      uint8_t* ioCount) {
+    if (!outIps || !ioCount || *ioCount >= maxIps) {
+        return;
+    }
+    mdns_result_t* results = nullptr;
+    esp_err_t err = mdns_query_ptr(service, "_tcp", timeoutMs, 16u, &results);
+    if (err != ESP_OK || !results) {
+        if (results) {
+            mdns_query_results_free(results);
+        }
+        return;
+    }
+    for (mdns_result_t* r = results; r != nullptr && *ioCount < maxIps; r = r->next) {
+        for (mdns_ip_addr_t* a = r->addr; a != nullptr && *ioCount < maxIps; a = a->next) {
+            if (a->addr.type != ESP_IPADDR_TYPE_V4) {
+                continue;
+            }
+            IPAddress ip(a->addr.u_addr.ip4.addr);
+            const uint32_t hostIp = ipToHostOrder(ip);
+            if (LanSecurity::isAllowedLanTarget(hostIp, localIp, subnetMask) &&
+                !containsIp(outIps, *ioCount, hostIp)) {
+                outIps[(*ioCount)++] = hostIp;
+            }
+        }
+    }
+    mdns_query_results_free(results);
+}
+
 }  // namespace
+
+ScanScope parseScanScope(const char* s) {
+    if (!s) {
+        return ScanScope::All;
+    }
+    if (strcmp(s, "modbus") == 0) {
+        return ScanScope::Modbus;
+    }
+    if (strcmp(s, "http") == 0) {
+        return ScanScope::Http;
+    }
+    return ScanScope::All;
+}
 
 bool connectTarget(WiFiClient& client,
                    uint32_t targetIp,
@@ -194,6 +242,162 @@ LanModbusCodec::Status readRegisters(WiFiClient& client,
         pdu, hdrRes.pduLen, fc, count, outRegs, outExceptionCode);
 }
 
+LanHttpCodec::Status httpGetJson(uint32_t targetIp,
+                                 uint16_t port,
+                                 const char* path,
+                                 uint32_t localIp,
+                                 uint32_t subnetMask,
+                                 uint16_t connectTimeoutMs,
+                                 uint16_t readTimeoutMs,
+                                 char* hdrBuf,
+                                 size_t hdrCap,
+                                 char* bodyBuf,
+                                 size_t bodyCap,
+                                 size_t* outBodyLen,
+                                 bool* outConnected,
+                                 const char** outConnErr) {
+    if (outBodyLen) {
+        *outBodyLen = 0u;
+    }
+    if (outConnected) {
+        *outConnected = false;
+    }
+    if (outConnErr) {
+        *outConnErr = "";
+    }
+    if (!hdrBuf || hdrCap < (LanHttpCodec::MAX_HTTP_HEADER_BYTES + 1u) ||
+        !bodyBuf || bodyCap < (LanHttpCodec::MAX_HTTP_BODY_BYTES + 1u)) {
+        return LanHttpCodec::Status::InvalidRequest;
+    }
+
+    char ipStr[16];
+    LanSecurity::formatIpv4(targetIp, ipStr, sizeof(ipStr));
+    char reqBuf[192];
+    const size_t reqLen = LanHttpCodec::buildGetRequest(path, ipStr, port, reqBuf, sizeof(reqBuf));
+    if (reqLen == 0u) {
+        return LanHttpCodec::Status::InvalidRequest;
+    }
+
+    WiFiClient client;
+    const char* connErr = nullptr;
+    if (!connectTarget(client, targetIp, port, localIp, subnetMask, connectTimeoutMs, &connErr)) {
+        if (outConnErr) {
+            *outConnErr = connErr ? connErr : "tcp_timeout";
+        }
+        return (connErr && strcmp(connErr, "tcp_timeout") == 0)
+                   ? LanHttpCodec::Status::Timeout
+                   : LanHttpCodec::Status::TcpError;
+    }
+    if (outConnected) {
+        *outConnected = true;
+    }
+
+    const uint32_t startMs = millis();
+    if (client.write(reinterpret_cast<const uint8_t*>(reqBuf), reqLen) != reqLen) {
+        client.stop();
+        return LanHttpCodec::Status::TcpError;
+    }
+
+    // Read HTTP headers byte-by-byte up to MAX_HTTP_HEADER_BYTES until \r\n\r\n
+    size_t hdrLen = 0u;
+    bool foundEnd = false;
+    while (hdrLen < LanHttpCodec::MAX_HTTP_HEADER_BYTES) {
+        if ((millis() - startMs) >= readTimeoutMs) {
+            client.stop();
+            return LanHttpCodec::Status::Timeout;
+        }
+        if (client.available() > 0) {
+            int ch = client.read();
+            if (ch >= 0) {
+                hdrBuf[hdrLen++] = static_cast<char>(ch);
+                if (hdrLen >= 4u &&
+                    hdrBuf[hdrLen - 4u] == '\r' &&
+                    hdrBuf[hdrLen - 3u] == '\n' &&
+                    hdrBuf[hdrLen - 2u] == '\r' &&
+                    hdrBuf[hdrLen - 1u] == '\n') {
+                    foundEnd = true;
+                    break;
+                }
+                continue;
+            }
+        }
+        if (!client.connected() && client.available() == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    hdrBuf[hdrLen] = '\0';
+
+    if (!foundEnd) {
+        client.stop();
+        return LanHttpCodec::Status::HttpError;
+    }
+
+    const LanHttpCodec::ParsedHeaders hdr =
+        LanHttpCodec::parseResponseHeaders(hdrBuf, hdrLen);
+    if (hdr.status != LanHttpCodec::Status::Ok) {
+        client.stop();
+        return hdr.status;
+    }
+
+    // Read body up to Content-Length (or EOF when Content-Length omitted), cap 6144 B
+    size_t bodyLen = 0u;
+    if (hdr.hasContentLength) {
+        while (bodyLen < hdr.contentLength) {
+            if ((millis() - startMs) >= readTimeoutMs) {
+                client.stop();
+                return LanHttpCodec::Status::Timeout;
+            }
+            int avail = client.available();
+            if (avail > 0) {
+                const size_t want = hdr.contentLength - bodyLen;
+                int n = client.read(reinterpret_cast<uint8_t*>(bodyBuf + bodyLen), want);
+                if (n > 0) {
+                    bodyLen += static_cast<size_t>(n);
+                    continue;
+                }
+            }
+            if (!client.connected() && client.available() == 0) {
+                client.stop();
+                return LanHttpCodec::Status::HttpError;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    } else {
+        for (;;) {
+            if ((millis() - startMs) >= readTimeoutMs) {
+                client.stop();
+                return LanHttpCodec::Status::Timeout;
+            }
+            int avail = client.available();
+            if (avail > 0) {
+                if (bodyLen >= LanHttpCodec::MAX_HTTP_BODY_BYTES) {
+                    // Byte 6145 arrived -> strictly too large
+                    client.stop();
+                    return LanHttpCodec::Status::TooLarge;
+                }
+                const size_t space = LanHttpCodec::MAX_HTTP_BODY_BYTES - bodyLen;
+                int n = client.read(reinterpret_cast<uint8_t*>(bodyBuf + bodyLen), space);
+                if (n > 0) {
+                    bodyLen += static_cast<size_t>(n);
+                    continue;
+                }
+            }
+            if (!client.connected() && client.available() == 0) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+
+    bodyBuf[bodyLen] = '\0';
+    client.stop();
+    if (outBodyLen) {
+        *outBodyLen = bodyLen;
+    }
+    return LanHttpCodec::Status::Ok;
+}
+
 uint8_t discoverSpeedwireIps(uint32_t localIp,
                              uint32_t subnetMask,
                              uint32_t* outIps,
@@ -228,7 +432,9 @@ uint8_t discoverSpeedwireIps(uint32_t localIp,
         }
 
         int pktLen = udp.parsePacket();
-        while (pktLen > 0) {
+        while (pktLen > 0 &&
+               (millis() - startMs) < 1500u &&
+               !(abortFlag && *abortFlag)) {
             int toRead = (pktLen < static_cast<int>(sizeof(rxBuf)))
                              ? pktLen
                              : static_cast<int>(sizeof(rxBuf));
@@ -253,6 +459,26 @@ uint8_t discoverSpeedwireIps(uint32_t localIp,
     return foundCount;
 }
 
+uint8_t discoverMdnsHttpIps(uint32_t localIp,
+                            uint32_t subnetMask,
+                            uint32_t* outIps,
+                            uint8_t maxIps,
+                            const volatile bool* abortFlag) {
+    if (!outIps || maxIps == 0u || localIp == 0u || subnetMask == 0u) {
+        return 0u;
+    }
+    uint8_t count = 0u;
+    if (abortFlag && *abortFlag) {
+        return 0u;
+    }
+    queryMdnsService("_tesla", 450u, localIp, subnetMask, outIps, maxIps, &count);
+    if (abortFlag && *abortFlag) {
+        return count;
+    }
+    queryMdnsService("_http", 450u, localIp, subnetMask, outIps, maxIps, &count);
+    return count;
+}
+
 bool probeModbusDevice(uint32_t targetIp,
                        uint32_t localIp,
                        uint32_t subnetMask,
@@ -260,7 +486,11 @@ bool probeModbusDevice(uint32_t targetIp,
                        uint16_t readTimeoutMs,
                        bool fromSpeedwire,
                        uint16_t* txIdCounter,
-                       LanConfig::DiscoveredDevice* out) {
+                       LanConfig::DiscoveredDevice* out,
+                       const char** outConnErr) {
+    if (outConnErr) {
+        *outConnErr = "";
+    }
     if (!out || !txIdCounter) {
         return false;
     }
@@ -277,6 +507,9 @@ bool probeModbusDevice(uint32_t targetIp,
                        subnetMask,
                        connectTimeoutMs,
                        &err)) {
+        if (outConnErr) {
+            *outConnErr = err ? err : "tcp_timeout";
+        }
         if (fromSpeedwire) {
             snprintf(out->proto, sizeof(out->proto), "%s", "sma");
             out->unit_id = LanSpeedwireCodec::SMA_UNIT_ID;
@@ -378,6 +611,91 @@ bool probeModbusDevice(uint32_t targetIp,
     return true;
 }
 
+bool probeHttpDevice(uint32_t targetIp,
+                     uint32_t localIp,
+                     uint32_t subnetMask,
+                     uint16_t connectTimeoutMs,
+                     uint16_t readTimeoutMs,
+                     char* hdrBuf,
+                     size_t hdrCap,
+                     char* bodyBuf,
+                     size_t bodyCap,
+                     LanConfig::DiscoveredDevice* out) {
+    if (!out || !hdrBuf || !bodyBuf) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->ip = targetIp;
+    out->port = LanConfig::DEFAULT_HTTP_PORT;
+    out->http = true;
+
+    static const char* const kPaths[3] = {
+        "/api/1/version",
+        "/readings",
+        "/solar_api/GetAPIVersion.cgi",
+    };
+    const uint16_t followConnectMs =
+        (connectTimeoutMs < TIER3_DEEP_ALIVE_CONNECT_MS)
+            ? TIER3_DEEP_ALIVE_CONNECT_MS
+            : connectTimeoutMs;
+
+    for (uint8_t idx = 0u; idx < 3u; ++idx) {
+        size_t bodyLen = 0u;
+        bool connected = false;
+        const char* connErr = nullptr;
+        const LanHttpCodec::Status st = httpGetJson(
+            targetIp,
+            LanConfig::DEFAULT_HTTP_PORT,
+            kPaths[idx],
+            localIp,
+            subnetMask,
+            (idx == 0u) ? connectTimeoutMs : followConnectMs,
+            readTimeoutMs,
+            hdrBuf,
+            hdrCap,
+            bodyBuf,
+            bodyCap,
+            &bodyLen,
+            &connected,
+            &connErr);
+        if (idx == 0u && !connected) {
+            return false;
+        }
+        if (st != LanHttpCodec::Status::Ok) {
+            continue;
+        }
+        if (idx == 0u) {
+            LanHttpCodec::TeslaVersionInfo twc;
+            if (LanHttpCodec::parseTeslaVersionJson(bodyBuf, bodyLen, &twc)) {
+                snprintf(out->proto, sizeof(out->proto), "%s", "tesla_wc3");
+                snprintf(out->serial, sizeof(out->serial), "%s", twc.serial);
+                snprintf(out->part_number, sizeof(out->part_number), "%s", twc.part_number);
+                snprintf(out->fw_version, sizeof(out->fw_version), "%s", twc.fw_version);
+                return true;
+            }
+        } else if (idx == 1u) {
+            LanHttpCodec::SolisEcoReadingsInfo sol;
+            if (LanHttpCodec::parseSolisEcoReadingsJson(bodyBuf, bodyLen, &sol)) {
+                snprintf(out->proto, sizeof(out->proto), "%s", "soliseco");
+                snprintf(out->model_name, sizeof(out->model_name), "%s", sol.model_name);
+                snprintf(out->serial, sizeof(out->serial), "%s", sol.serial);
+                snprintf(out->fw_version, sizeof(out->fw_version), "%s", sol.fw_version);
+                return true;
+            }
+        } else {
+            LanHttpCodec::FroniusVersionInfo fr;
+            if (LanHttpCodec::parseFroniusVersionJson(bodyBuf, bodyLen, &fr)) {
+                snprintf(out->proto, sizeof(out->proto), "%s", "fronius");
+                out->has_api_version = true;
+                out->api_version = fr.api_version;
+                snprintf(out->fw_version, sizeof(out->fw_version), "%s", fr.fw_version);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool readSmaSerial(uint32_t targetIp,
                    uint32_t localIp,
                    uint32_t subnetMask,
@@ -420,9 +738,14 @@ bool readSmaSerial(uint32_t targetIp,
 }
 
 uint8_t runScan(bool deep,
+                ScanScope scope,
                 uint32_t localIp,
                 uint32_t subnetMask,
                 uint16_t* txIdCounter,
+                char* hdrBuf,
+                size_t hdrCap,
+                char* bodyBuf,
+                size_t bodyCap,
                 LanConfig::DiscoveredDevice* outDevices,
                 uint8_t maxDevices,
                 bool* outTruncated,
@@ -433,38 +756,81 @@ uint8_t runScan(bool deep,
         *outTruncated = false;
     }
 
-    uint32_t speedwireIps[LanConfig::MAX_DISCOVERED_DEVICES];
-    const uint8_t swCount = discoverSpeedwireIps(
-        localIp, subnetMask, speedwireIps, LanConfig::MAX_DISCOVERED_DEVICES, abortFlag);
-
     uint8_t foundCount = 0u;
-    for (uint8_t i = 0u; i < swCount; ++i) {
-        if (abortFlag && *abortFlag) {
-            if (outTruncated) {
-                *outTruncated = true;
+    uint32_t speedwireIps[LanConfig::MAX_DISCOVERED_DEVICES];
+    uint8_t swCount = 0u;
+    uint32_t mdnsHttpIps[LanConfig::MAX_DISCOVERED_DEVICES];
+    uint8_t mdnsCount = 0u;
+
+    // Tier 1: Speedwire multicast (for scope "all" or "modbus")
+    if (scope != ScanScope::Http) {
+        swCount = discoverSpeedwireIps(
+            localIp, subnetMask, speedwireIps, LanConfig::MAX_DISCOVERED_DEVICES, abortFlag);
+
+        for (uint8_t i = 0u; i < swCount; ++i) {
+            if (abortFlag && *abortFlag) {
+                if (outTruncated) {
+                    *outTruncated = true;
+                }
+                break;
             }
-            break;
-        }
-        if (foundCount >= maxDevices) {
-            if (outTruncated) {
-                *outTruncated = true;
+            if (foundCount >= maxDevices) {
+                if (outTruncated) {
+                    *outTruncated = true;
+                }
+                break;
             }
-            break;
+            LanConfig::DiscoveredDevice dev;
+            if (probeModbusDevice(speedwireIps[i],
+                                  localIp,
+                                  subnetMask,
+                                  TIER1_CONNECT_TIMEOUT_MS,
+                                  TIER1_READ_TIMEOUT_MS,
+                                  true,
+                                  txIdCounter,
+                                  &dev)) {
+                outDevices[foundCount++] = dev;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
-        LanConfig::DiscoveredDevice dev;
-        if (probeModbusDevice(speedwireIps[i],
-                              localIp,
-                              subnetMask,
-                              TIER1_CONNECT_TIMEOUT_MS,
-                              TIER1_READ_TIMEOUT_MS,
-                              true,
-                              txIdCounter,
-                              &dev)) {
-            outDevices[foundCount++] = dev;
-        }
-        vTaskDelay(pdMS_TO_TICKS(5));
     }
 
+    // Tier 3a: Fast mDNS + HTTP probe (for scope "all" or "http")
+    if (scope != ScanScope::Modbus && !(abortFlag && *abortFlag)) {
+        mdnsCount = discoverMdnsHttpIps(
+            localIp, subnetMask, mdnsHttpIps, LanConfig::MAX_DISCOVERED_DEVICES, abortFlag);
+
+        for (uint8_t i = 0u; i < mdnsCount; ++i) {
+            if (abortFlag && *abortFlag) {
+                if (outTruncated) {
+                    *outTruncated = true;
+                }
+                break;
+            }
+            if (foundCount >= maxDevices) {
+                if (outTruncated) {
+                    *outTruncated = true;
+                }
+                break;
+            }
+            LanConfig::DiscoveredDevice dev;
+            if (probeHttpDevice(mdnsHttpIps[i],
+                                localIp,
+                                subnetMask,
+                                TIER3_FAST_CONNECT_TIMEOUT_MS,
+                                TIER3_FAST_READ_TIMEOUT_MS,
+                                hdrBuf,
+                                hdrCap,
+                                bodyBuf,
+                                bodyCap,
+                                &dev)) {
+                outDevices[foundCount++] = dev;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+
+    // Tier 2 / Tier 3b: Deep bounded /24 scan (<= 254 hosts, <= 60 s wall-clock cap)
     if (deep && !(abortFlag && *abortFlag)) {
         const uint32_t base = LanSecurity::computeScanBase24(localIp);
         for (uint32_t host = 1u; host <= 254u; ++host) {
@@ -485,29 +851,102 @@ uint8_t runScan(bool deep,
             if (!LanSecurity::isAllowedLanTarget(cand, localIp, subnetMask)) {
                 continue;
             }
-            if (containsIp(speedwireIps, swCount, cand)) {
-                continue;
-            }
 
-            LanConfig::DiscoveredDevice dev;
-            if (probeModbusDevice(cand,
-                                  localIp,
-                                  subnetMask,
-                                  TIER2_CONNECT_TIMEOUT_MS,
-                                  TIER2_READ_TIMEOUT_MS,
-                                  false,
-                                  txIdCounter,
-                                  &dev)) {
-                if (foundCount >= maxDevices) {
-                    if (outTruncated) {
-                        *outTruncated = true;
-                    }
-                    break;
+            if (scope == ScanScope::Http) {
+                if (containsIp(mdnsHttpIps, mdnsCount, cand)) {
+                    continue;
                 }
-                outDevices[foundCount++] = dev;
+                LanConfig::DiscoveredDevice httpDev;
+                if (probeHttpDevice(cand,
+                                    localIp,
+                                    subnetMask,
+                                    TIER3_DEEP_CONNECT_TIMEOUT_MS,
+                                    TIER3_DEEP_READ_TIMEOUT_MS,
+                                    hdrBuf,
+                                    hdrCap,
+                                    bodyBuf,
+                                    bodyCap,
+                                    &httpDev)) {
+                    if (foundCount >= maxDevices) {
+                        if (outTruncated) {
+                            *outTruncated = true;
+                        }
+                        break;
+                    }
+                    outDevices[foundCount++] = httpDev;
+                }
+            } else {
+                const bool alreadySw = containsIp(speedwireIps, swCount, cand);
+                const bool alreadyMdns = containsIp(mdnsHttpIps, mdnsCount, cand);
+                if (!alreadySw) {
+                    LanConfig::DiscoveredDevice modDev;
+                    const char* connErr = nullptr;
+                    const bool modOk = probeModbusDevice(cand,
+                                                         localIp,
+                                                         subnetMask,
+                                                         TIER2_CONNECT_TIMEOUT_MS,
+                                                         TIER2_READ_TIMEOUT_MS,
+                                                         false,
+                                                         txIdCounter,
+                                                         &modDev,
+                                                         &connErr);
+                    if (modOk) {
+                        if (foundCount >= maxDevices) {
+                            if (outTruncated) {
+                                *outTruncated = true;
+                            }
+                            break;
+                        }
+                        outDevices[foundCount++] = modDev;
+
+                        // Non-SMA Modbus host (e.g. Fronius with SunSpec :502 + Solar API :80)
+                        if (scope == ScanScope::All &&
+                            !alreadyMdns &&
+                            strcmp(modDev.proto, "sma") != 0 &&
+                            foundCount < maxDevices) {
+                            LanConfig::DiscoveredDevice httpDev;
+                            if (probeHttpDevice(cand,
+                                                localIp,
+                                                subnetMask,
+                                                TIER3_DEEP_ALIVE_CONNECT_MS,
+                                                TIER3_DEEP_READ_TIMEOUT_MS,
+                                                hdrBuf,
+                                                hdrCap,
+                                                bodyBuf,
+                                                bodyCap,
+                                                &httpDev)) {
+                                outDevices[foundCount++] = httpDev;
+                            }
+                        }
+                    } else if (scope == ScanScope::All &&
+                               !alreadyMdns &&
+                               connErr &&
+                               strcmp(connErr, "tcp_refused") == 0) {
+                        // Alive LAN host with port 502 closed -> probe port 80
+                        LanConfig::DiscoveredDevice httpDev;
+                        if (probeHttpDevice(cand,
+                                            localIp,
+                                            subnetMask,
+                                            TIER3_DEEP_ALIVE_CONNECT_MS,
+                                            TIER3_DEEP_READ_TIMEOUT_MS,
+                                            hdrBuf,
+                                            hdrCap,
+                                            bodyBuf,
+                                            bodyCap,
+                                            &httpDev)) {
+                            if (foundCount >= maxDevices) {
+                                if (outTruncated) {
+                                    *outTruncated = true;
+                                }
+                                break;
+                            }
+                            outDevices[foundCount++] = httpDev;
+                        }
+                    }
+                }
             }
 
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(pdMS_TO_TICKS(2));
         }
     }
 
