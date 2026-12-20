@@ -263,6 +263,7 @@ ParsedHeaders parseResponseHeaders(const char* hdrBuf, size_t hdrLen) {
         if (startsWithCi(line, lLen, "transfer-encoding:")) {
             if (containsCi(line + 18, lLen - 18u, "chunked")) {
                 res.isChunked = true;
+            } else {
                 return res;
             }
         } else if (startsWithCi(line, lLen, "content-length:")) {
@@ -296,8 +297,50 @@ ParsedHeaders parseResponseHeaders(const char* hdrBuf, size_t hdrLen) {
         pos = nextPos;
     }
 
+    // Reject conflicting Transfer-Encoding: chunked + Content-Length (RFC 7230 §3.3.3 smuggling defense)
+    if (res.isChunked && res.hasContentLength) {
+        return res;
+    }
+
     res.status = Status::Ok;
     return res;
+}
+
+Status parseChunkSizeLine(const char* line, size_t len, size_t* outChunkSize) {
+    if (!line || !outChunkSize || len == 0u) {
+        return Status::HttpError;
+    }
+    size_t digits = 0u;
+    size_t val = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const char c = line[i];
+        if (c == ';' || c == ' ' || c == '\t') {
+            break;
+        }
+        uint8_t nib = 0u;
+        if (c >= '0' && c <= '9') {
+            nib = static_cast<uint8_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nib = static_cast<uint8_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            nib = static_cast<uint8_t>(c - 'A' + 10);
+        } else {
+            return Status::HttpError;
+        }
+        ++digits;
+        if (digits > 8u) {
+            return Status::TooLarge;
+        }
+        val = (val << 4) | nib;
+        if (val > MAX_HTTP_BODY_BYTES) {
+            return Status::TooLarge;
+        }
+    }
+    if (digits == 0u) {
+        return Status::HttpError;
+    }
+    *outChunkSize = val;
+    return Status::Ok;
 }
 
 Status extractEndpointFields(const char* body,

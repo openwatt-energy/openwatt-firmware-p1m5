@@ -1052,7 +1052,7 @@ bool LanGateway::handleCommand(const char* cmd,
 
         if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
             delete parsed;
-            enqueueConfigError("upserted", "busy", "gateway mutex busy; retry");
+            enqueueConfigError("upserted", "busy", "busy");
             return true;
         }
 
@@ -1063,7 +1063,7 @@ bool LanGateway::handleCommand(const char* cmd,
         if (slot < 0) {
             xSemaphoreGive(g_mutex);
             delete parsed;
-            enqueueConfigError("upserted", "too_many_devices", "max 8 devices allowed");
+            enqueueConfigError("upserted", "too_many_devices", "max 8");
             return true;
         }
 
@@ -1078,11 +1078,10 @@ bool LanGateway::handleCommand(const char* cmd,
         delete parsed;
 
         if (!nvsOk) {
-            enqueueConfigError("upserted", "nvs_error", "failed to save LAN slot to NVS");
+            enqueueConfigError("upserted", "nvs_error", "nvs");
             return true;
         }
 
-        LOG_INFO(MODULE_LAN, "Upserted LAN device into slot %d", slot);
         enqueueConfigSnapshot("upserted");
         return true;
     }
@@ -1097,14 +1096,14 @@ bool LanGateway::handleCommand(const char* cmd,
         }
 
         if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
-            enqueueConfigError("deleted", "busy", "gateway mutex busy; retry");
+            enqueueConfigError("deleted", "busy", "busy");
             return true;
         }
 
         const int slot = g_config.findSlotBySubId(subId);
         if (slot < 0) {
             xSemaphoreGive(g_mutex);
-            enqueueConfigError("deleted", "device_not_found", "sub_id not found");
+            enqueueConfigError("deleted", "device_not_found", "not found");
             return true;
         }
 
@@ -1118,11 +1117,10 @@ bool LanGateway::handleCommand(const char* cmd,
         xSemaphoreGive(g_mutex);
 
         if (!nvsOk) {
-            enqueueConfigError("deleted", "nvs_error", "failed to erase LAN slot from NVS");
+            enqueueConfigError("deleted", "nvs_error", "nvs");
             return true;
         }
 
-        LOG_INFO(MODULE_LAN, "Deleted LAN device %s from slot %d", subId, slot);
         enqueueConfigSnapshot("deleted");
         return true;
     }
@@ -1130,7 +1128,7 @@ bool LanGateway::handleCommand(const char* cmd,
     if (strcmp(cmd, "set_lan_devices") == 0) {
         auto* parsed = new (std::nothrow) LanConfig::GatewayConfig;
         if (!parsed) {
-            enqueueConfigError("set", "nvs_error", "out of memory");
+            enqueueConfigError("set", "nvs_error", "oom");
             return true;
         }
 
@@ -1147,8 +1145,7 @@ bool LanGateway::handleCommand(const char* cmd,
 
         if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
             delete parsed;
-            LOG_WARN(MODULE_LAN, "set_lan_devices timed out acquiring g_mutex");
-            enqueueConfigError("set", "busy", "gateway mutex busy; retry");
+            enqueueConfigError("set", "busy", "busy");
             return true;
         }
 
@@ -1165,11 +1162,10 @@ bool LanGateway::handleCommand(const char* cmd,
         delete parsed;
 
         if (!nvsOk) {
-            enqueueConfigError("set", "nvs_error", "failed to save LAN slots to NVS");
+            enqueueConfigError("set", "nvs_error", "nvs");
             return true;
         }
 
-        LOG_INFO(MODULE_LAN, "Updated LAN config (%u devices)", static_cast<unsigned>(parsedCount));
         enqueueConfigSnapshot("set");
         return true;
     }
@@ -1181,8 +1177,7 @@ bool LanGateway::handleCommand(const char* cmd,
 
     if (strcmp(cmd, "clear_lan_devices") == 0) {
         if (xSemaphoreTake(g_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
-            LOG_WARN(MODULE_LAN, "clear_lan_devices timed out acquiring g_mutex");
-            enqueueConfigError("cleared", "busy", "gateway mutex busy; retry");
+            enqueueConfigError("cleared", "busy", "busy");
             return true;
         }
 
@@ -1195,10 +1190,9 @@ bool LanGateway::handleCommand(const char* cmd,
         xSemaphoreGive(g_mutex);
 
         if (!nvsOk) {
-            enqueueConfigError("cleared", "nvs_error", "failed to erase LAN slots");
+            enqueueConfigError("cleared", "nvs_error", "nvs");
             return true;
         }
-        LOG_INFO(MODULE_LAN, "Cleared LAN devices config");
         enqueueConfigSnapshot("cleared");
         return true;
     }

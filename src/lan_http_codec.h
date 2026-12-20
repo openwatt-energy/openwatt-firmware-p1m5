@@ -88,8 +88,13 @@ size_t buildGetRequest(const char* path,
 
 // Parses HTTP/1.0 or HTTP/1.1 response headers (up to \r\n\r\n).
 // Rejects 3xx redirects (Status::Redirect), non-200 status (Status::HttpError),
-// Transfer-Encoding: chunked (Status::HttpError), and Content-Length > 6144 (Status::TooLarge).
+// Content-Length + Transfer-Encoding smuggling (Status::HttpError), and Content-Length > 6144 (Status::TooLarge).
+// Supports bounded Transfer-Encoding: chunked (required by Tesla Wall Connector Gen 3).
 ParsedHeaders parseResponseHeaders(const char* hdrBuf, size_t hdrLen);
+
+// Parses a single RFC 7230 hex chunk-size line (without trailing \r\n).
+// Rejects non-hex/empty/malformed lines (HttpError) and chunk sizes > MAX_HTTP_BODY_BYTES (TooLarge).
+Status parseChunkSizeLine(const char* line, size_t len, size_t* outChunkSize);
 
 // Deserializes JSON body using ArduinoJson v7 DeserializationOption::Filter + NestingLimit(6)
 // and extracts all fields matching epIdx into outVals/outHasVal.
