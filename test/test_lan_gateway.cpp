@@ -972,11 +972,40 @@ void test_http_response_header_parser(void) {
     h = LanHttpCodec::parseResponseHeaders(notFound, strlen(notFound));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError), static_cast<uint8_t>(h.status));
 
-    // Transfer-Encoding: chunked rejected (case-insensitive)
-    const char* chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, Chunked\r\n\r\n";
+    // Transfer-Encoding: chunked accepted (Tesla WC3 sends chunked even on HTTP/1.0!)
+    const char* chunked =
+        "HTTP/1.1 200 OK\r\n"
+        "Connection: keep-alive\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Type: application/json\r\n\r\n";
     h = LanHttpCodec::parseResponseHeaders(chunked, strlen(chunked));
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError), static_cast<uint8_t>(h.status));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok), static_cast<uint8_t>(h.status));
     TEST_ASSERT_TRUE(h.isChunked);
+    TEST_ASSERT_FALSE(h.hasContentLength);
+
+    // Reject smuggling combo: Transfer-Encoding: chunked + Content-Length
+    const char* smuggle =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
+    h = LanHttpCodec::parseResponseHeaders(smuggle, strlen(smuggle));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError), static_cast<uint8_t>(h.status));
+
+    // Chunk-size hex parser boundary tests
+    size_t csz = 999u;
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("0", 1u, &csz)));
+    TEST_ASSERT_EQUAL_UINT32(0u, csz);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("12a", 3u, &csz)));
+    TEST_ASSERT_EQUAL_UINT32(0x12Au, csz);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::Ok),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("1800;ext=1", 10u, &csz)));
+    TEST_ASSERT_EQUAL_UINT32(6144u, csz);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::TooLarge),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("1801", 4u, &csz)));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("xyz", 3u, &csz)));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(LanHttpCodec::Status::HttpError),
+                            static_cast<uint8_t>(LanHttpCodec::parseChunkSizeLine("", 0u, &csz)));
 }
 
 void test_http_filtered_extraction_tesla_soliseco_fronius(void) {

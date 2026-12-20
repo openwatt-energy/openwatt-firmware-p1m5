@@ -16,6 +16,39 @@ namespace LanDiscovery {
 
 namespace {
 
+bool readUntilMatch(WiFiClient& client,
+                    char* buf,
+                    size_t maxLen,
+                    const char* term,
+                    size_t termLen,
+                    uint32_t startMs,
+                    uint16_t timeoutMs,
+                    size_t* outLen) {
+    size_t got = 0u;
+    while (got < maxLen) {
+        if ((millis() - startMs) >= timeoutMs) {
+            return false;
+        }
+        if (client.available() > 0) {
+            int ch = client.read();
+            if (ch >= 0) {
+                buf[got++] = static_cast<char>(ch);
+                if (got >= termLen && memcmp(buf + got - termLen, term, termLen) == 0) {
+                    *outLen = got;
+                    return true;
+                }
+                continue;
+            }
+        }
+        if (!client.connected() && client.available() == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    *outLen = got;
+    return false;
+}
+
 bool readExact(WiFiClient& client,
                uint8_t* buf,
                size_t len,
@@ -298,40 +331,22 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
         return LanHttpCodec::Status::TcpError;
     }
 
-    // Read HTTP headers byte-by-byte up to MAX_HTTP_HEADER_BYTES until \r\n\r\n
+    // Read HTTP headers up to MAX_HTTP_HEADER_BYTES until \r\n\r\n
     size_t hdrLen = 0u;
-    bool foundEnd = false;
-    while (hdrLen < LanHttpCodec::MAX_HTTP_HEADER_BYTES) {
-        if ((millis() - startMs) >= readTimeoutMs) {
-            client.stop();
-            return LanHttpCodec::Status::Timeout;
-        }
-        if (client.available() > 0) {
-            int ch = client.read();
-            if (ch >= 0) {
-                hdrBuf[hdrLen++] = static_cast<char>(ch);
-                if (hdrLen >= 4u &&
-                    hdrBuf[hdrLen - 4u] == '\r' &&
-                    hdrBuf[hdrLen - 3u] == '\n' &&
-                    hdrBuf[hdrLen - 2u] == '\r' &&
-                    hdrBuf[hdrLen - 1u] == '\n') {
-                    foundEnd = true;
-                    break;
-                }
-                continue;
-            }
-        }
-        if (!client.connected() && client.available() == 0) {
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(2));
+    if (!readUntilMatch(client,
+                        hdrBuf,
+                        LanHttpCodec::MAX_HTTP_HEADER_BYTES,
+                        "\r\n\r\n",
+                        4u,
+                        startMs,
+                        readTimeoutMs,
+                        &hdrLen)) {
+        client.stop();
+        return ((millis() - startMs) >= readTimeoutMs)
+                   ? LanHttpCodec::Status::Timeout
+                   : LanHttpCodec::Status::HttpError;
     }
     hdrBuf[hdrLen] = '\0';
-
-    if (!foundEnd) {
-        client.stop();
-        return LanHttpCodec::Status::HttpError;
-    }
 
     const LanHttpCodec::ParsedHeaders hdr =
         LanHttpCodec::parseResponseHeaders(hdrBuf, hdrLen);
@@ -340,29 +355,77 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
         return hdr.status;
     }
 
-    // Read body up to Content-Length (or EOF when Content-Length omitted), cap 6144 B
+    // Read body: chunked (Tesla WC3), Content-Length (SolisEco), or read-to-EOF; cap 6144 B
     size_t bodyLen = 0u;
-    if (hdr.hasContentLength) {
-        while (bodyLen < hdr.contentLength) {
-            if ((millis() - startMs) >= readTimeoutMs) {
+    if (hdr.isChunked) {
+        bool done = false;
+        for (uint8_t chunkIdx = 0u; chunkIdx < 64u && !done; ++chunkIdx) {
+            char sizeLine[32];
+            size_t lineLen = 0u;
+            if (!readUntilMatch(client,
+                                sizeLine,
+                                sizeof(sizeLine) - 1u,
+                                "\r\n",
+                                2u,
+                                startMs,
+                                readTimeoutMs,
+                                &lineLen)) {
                 client.stop();
-                return LanHttpCodec::Status::Timeout;
+                return ((millis() - startMs) >= readTimeoutMs)
+                           ? LanHttpCodec::Status::Timeout
+                           : LanHttpCodec::Status::HttpError;
             }
-            int avail = client.available();
-            if (avail > 0) {
-                const size_t want = hdr.contentLength - bodyLen;
-                int n = client.read(reinterpret_cast<uint8_t*>(bodyBuf + bodyLen), want);
-                if (n > 0) {
-                    bodyLen += static_cast<size_t>(n);
-                    continue;
-                }
+            lineLen -= 2u;
+            size_t chunkSize = 0u;
+            LanHttpCodec::Status cs =
+                LanHttpCodec::parseChunkSizeLine(sizeLine, lineLen, &chunkSize);
+            if (cs != LanHttpCodec::Status::Ok) {
+                client.stop();
+                return cs;
             }
-            if (!client.connected() && client.available() == 0) {
+            if (chunkSize == 0u) {
+                done = true;
+                break;
+            }
+            if (bodyLen + chunkSize > LanHttpCodec::MAX_HTTP_BODY_BYTES) {
+                client.stop();
+                return LanHttpCodec::Status::TooLarge;
+            }
+            if (!readExact(client,
+                           reinterpret_cast<uint8_t*>(bodyBuf + bodyLen),
+                           chunkSize,
+                           startMs,
+                           readTimeoutMs)) {
+                client.stop();
+                return ((millis() - startMs) >= readTimeoutMs)
+                           ? LanHttpCodec::Status::Timeout
+                           : LanHttpCodec::Status::HttpError;
+            }
+            bodyLen += chunkSize;
+            uint8_t crlf[2] = {0u, 0u};
+            if (!readExact(client, crlf, 2u, startMs, readTimeoutMs) ||
+                crlf[0] != '\r' || crlf[1] != '\n') {
                 client.stop();
                 return LanHttpCodec::Status::HttpError;
             }
-            vTaskDelay(pdMS_TO_TICKS(2));
         }
+        if (!done) {
+            client.stop();
+            return LanHttpCodec::Status::HttpError;
+        }
+    } else if (hdr.hasContentLength) {
+        if (hdr.contentLength > 0u &&
+            !readExact(client,
+                       reinterpret_cast<uint8_t*>(bodyBuf),
+                       hdr.contentLength,
+                       startMs,
+                       readTimeoutMs)) {
+            client.stop();
+            return ((millis() - startMs) >= readTimeoutMs)
+                       ? LanHttpCodec::Status::Timeout
+                       : LanHttpCodec::Status::HttpError;
+        }
+        bodyLen = hdr.contentLength;
     } else {
         for (;;) {
             if ((millis() - startMs) >= readTimeoutMs) {
@@ -372,7 +435,6 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
             int avail = client.available();
             if (avail > 0) {
                 if (bodyLen >= LanHttpCodec::MAX_HTTP_BODY_BYTES) {
-                    // Byte 6145 arrived -> strictly too large
                     client.stop();
                     return LanHttpCodec::Status::TooLarge;
                 }
