@@ -1,7 +1,11 @@
 #include "ota_update.h"
 #include "ota_client.h"
+#include "config.h"
 #include "debug_logger.h"
 #include "led_handler.h"
+#if ENABLE_LAN_GATEWAY
+#include "lan_gateway.h"
+#endif
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 
@@ -40,13 +44,18 @@ bool OTAUpdate::checkUpdate() {
   snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   
+  #if ENABLE_LAN_GATEWAY
+  LanGateway::pauseForOTA();
+  delay(100);
+  #endif
+
   // Check for update
   OTAInfo info = OTAClient::checkForUpdate(deviceSerial, currentVersion, String(macStr));
   
   if (info.updateAvailable) {
     LOG_INFO(MODULE_OTA, "Update available, downloading...");
     
-    // Close all WebSocket clients to free up SSL/WiFi resources for OTA
+    // Close all WebSocket clients to free SSL/WiFi resources for OTA
     LOG_INFO(MODULE_OTA, "Closing WebSocket connections for OTA...");
     ws.closeAll();
     delay(100);  // Give time for connections to close
@@ -56,6 +65,11 @@ bool OTAUpdate::checkUpdate() {
     bool success = OTAClient::downloadAndApply(deviceSerial, currentVersion, String(macStr));
     
     LEDHandler::setOTAUpdate(false);
+    #if ENABLE_LAN_GATEWAY
+    if (!success) {
+      LanGateway::resumeAfterOTA();
+    }
+    #endif
     
     if (success) {
       // Device will reboot, so we won't reach here
@@ -65,7 +79,10 @@ bool OTAUpdate::checkUpdate() {
       return false;
     }
   }
-  
+
+  #if ENABLE_LAN_GATEWAY
+  LanGateway::resumeAfterOTA();
+  #endif
   return false;
 }
 

@@ -1,3 +1,4 @@
+#ifdef ARDUINO
 #include <unity.h>
 #include <Arduino.h>
 #include <string.h>
@@ -86,3 +87,4 @@ void test_generate_password_consistency(void) {
 }
 
 // Test functions - main() is in test_main.cpp
+#endif
