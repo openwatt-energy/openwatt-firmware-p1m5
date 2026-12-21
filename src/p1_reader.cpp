@@ -1,3 +1,4 @@
+#include <cstring>
 #include "config.h"  // ENABLE_P1_READER - must be set before p1_reader.h
 #include "p1_reader.h"
 #include "p1_dispatch.h"
@@ -54,6 +55,43 @@ static float extractFloatValue(const String& line) {
 
   String valueStr = line.substring(startIdx + 1, endIdx);
   return valueStr.toFloat();
+}
+
+static bool parseEnergyRegister(const String& line, P1Data& data) {
+  const char* text = line.c_str();
+  if (line.length() < 16 || std::strncmp(text, "1-0:", 4) != 0 ||
+      (text[4] != '1' && text[4] != '2') || std::strncmp(text + 5, ".8.", 3) != 0 ||
+      text[8] < '0' || text[8] > '5' || text[9] != '(') return false;
+
+  const char* valueStart = text + 10;
+  const char* cursor = valueStart;
+  while (*cursor >= '0' && *cursor <= '9') ++cursor;
+  if (cursor == valueStart) return false;
+  if (*cursor == '.') {
+    const char* fraction = ++cursor;
+    while (*cursor >= '0' && *cursor <= '9') ++cursor;
+    if (cursor == fraction) return false;
+  }
+  if (std::strcmp(cursor, "*kWh)") != 0) return false;
+  const double kWh = std::strtod(valueStart, nullptr);
+  if (!std::isfinite(kWh)) return false;
+
+  const bool importing = text[4] == '1';
+  const unsigned tariff = text[8] - '0';
+  if (tariff == 0) {
+    (importing ? data.consumptionTotalKWh : data.productionTotalKWh) = kWh;
+    (importing ? data.hasConsumptionTotal : data.hasProductionTotal) = true;
+    return true;
+  }
+
+  double* const tariffs[] = {&data.consumptionT1, &data.consumptionT2, &data.consumptionT3,
+                            &data.consumptionT4, &data.consumptionT5, &data.productionT1,
+                            &data.productionT2, &data.productionT3, &data.productionT4,
+                            &data.productionT5};
+  const unsigned index = (importing ? 0 : 5) + tariff - 1;
+  *tariffs[index] = kWh;
+  data.energyTariffMask |= 1u << index;
+  return true;
 }
 
 // A negative result denotes a missing or malformed nonnegative measurement.
@@ -222,45 +260,8 @@ P1Data P1Reader::parseTelegram(const String& telegram, bool authenticated) {
       data.tariffIndicator = extractStringValue(line).toInt();
       LOG_DEBUG(MODULE_P1, "%s", ("  -> Tariff: " + String(data.tariffIndicator)).c_str());
     }
-    else if (line.indexOf("1-0:1.8.1(") != -1 || line.indexOf("1-0:1.8.0(") != -1) {
-      data.consumptionT1 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Consumption T1 (or Total): " + String(data.consumptionT1)).c_str());
-    }
-    else if (line.indexOf("1-0:2.8.1(") != -1 || line.indexOf("1-0:2.8.0(") != -1) {
-      data.productionT1 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Production T1 (or Total): " + String(data.productionT1)).c_str());
-    }
-    else if (line.indexOf("1-0:1.8.2(") != -1) {
-      data.consumptionT2 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Consumption T2: " + String(data.consumptionT2)).c_str());
-    }
-    else if (line.indexOf("1-0:1.8.3(") != -1) {
-      data.consumptionT3 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Consumption T3: " + String(data.consumptionT3)).c_str());
-    }
-    else if (line.indexOf("1-0:1.8.4(") != -1) {
-      data.consumptionT4 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Consumption T4: " + String(data.consumptionT4)).c_str());
-    }
-    else if (line.indexOf("1-0:1.8.5(") != -1) {
-      data.consumptionT5 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Consumption T5: " + String(data.consumptionT5)).c_str());
-    }
-    else if (line.indexOf("1-0:2.8.2(") != -1) {
-      data.productionT2 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Production T2: " + String(data.productionT2)).c_str());
-    }
-    else if (line.indexOf("1-0:2.8.3(") != -1) {
-      data.productionT3 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Production T3: " + String(data.productionT3)).c_str());
-    }
-    else if (line.indexOf("1-0:2.8.4(") != -1) {
-      data.productionT4 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Production T4: " + String(data.productionT4)).c_str());
-    }
-    else if (line.indexOf("1-0:2.8.5(") != -1) {
-      data.productionT5 = extractFloatValue(line);
-      LOG_DEBUG(MODULE_P1, "%s", ("  -> Production T5: " + String(data.productionT5)).c_str());
+    else if (parseEnergyRegister(line, data)) {
+      // Energy and tariff presence are recorded together.
     }
     else if (line.indexOf("1-0:1.7.0(") != -1) {
       data.powerConsumed = extractMeasurement(line, "*kW)");
@@ -459,8 +460,8 @@ P1Data P1Reader::parseTelegram(const String& telegram, bool authenticated) {
   }
 
   // Meter identity and timestamp alone do not demonstrate usable measurements.
-  bool hasAnyData = (data.consumptionT1 > 0 || data.consumptionT2 > 0 ||
-                     data.productionT1 > 0 || data.productionT2 > 0 ||
+  bool hasAnyData = (data.energyTariffMask != 0 || data.hasConsumptionTotal ||
+                     data.hasProductionTotal ||
                      data.voltageL1 >= 0 || data.voltageL2 >= 0 || data.voltageL3 >= 0 ||
                      data.currentL1 >= 0 || data.currentL2 >= 0 || data.currentL3 >= 0 ||
                      data.powerConsumed >= 0 || data.powerProduced >= 0 ||

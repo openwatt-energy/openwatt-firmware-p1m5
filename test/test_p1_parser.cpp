@@ -104,6 +104,55 @@ void test_parse_distinguishes_zero_from_missing_measurements(void) {
   TEST_ASSERT_EQUAL_FLOAT(-1.0f, data.powerProduced);
 }
 
+void test_parse_keeps_energy_totals_separate_from_tariffs(void) {
+  const char* telegrams[] = {
+    "/TEST\r\n"
+    "\r\n"
+    "1-0:1.8.1(012555.733*kWh)\r\n"
+    "1-0:1.8.2(012304.617*kWh)\r\n"
+    "1-0:2.8.1(005694.894*kWh)\r\n"
+    "1-0:2.8.2(003297.086*kWh)\r\n"
+    "1-0:1.8.0(024860.350*kWh)\r\n"
+    "1-0:2.8.0(008991.980*kWh)\r\n"
+    "1-0:1.7.0(00.000*kW)\r\n"
+    "1-0:2.7.0(01.359*kW)\r\n"
+    "!8EF2",
+    "/TEST\r\n"
+    "\r\n"
+    "1-0:1.8.0(024860.350*kWh)\r\n"
+    "1-0:2.8.0(008991.980*kWh)\r\n"
+    "1-0:1.8.1(012555.733*kWh)\r\n"
+    "1-0:1.8.2(012304.617*kWh)\r\n"
+    "1-0:2.8.1(005694.894*kWh)\r\n"
+    "1-0:2.8.2(003297.086*kWh)\r\n"
+    "1-0:1.7.0(00.000*kW)\r\n"
+    "1-0:2.7.0(01.359*kW)\r\n"
+    "!D944"
+  };
+  for (const char* telegram : telegrams) {
+    const auto data = P1Reader::parseTelegram(String(telegram));
+    TEST_ASSERT_TRUE(data.valid);
+    TEST_ASSERT_TRUE(data.consumptionT1 == 12555.733);
+    TEST_ASSERT_TRUE(data.productionT1 == 5694.894);
+    TEST_ASSERT_TRUE(data.totalImportedKWh() == 24860.350);
+    TEST_ASSERT_TRUE(data.totalExportedKWh() == 8991.980);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, data.powerConsumed);
+    TEST_ASSERT_EQUAL_FLOAT(1.359f, data.powerProduced);
+  }
+  const auto totals = P1Reader::parseTelegram(
+    "/TEST\r\n"
+    "\r\n"
+    "1-0:1.8.0(024860.350*kWh)\r\n"
+    "1-0:2.8.0(008991.980*kWh)\r\n"
+    "1-0:1.7.0(00.000*kW)\r\n"
+    "1-0:2.7.0(01.359*kW)\r\n"
+    "!CF67"
+  );
+  TEST_ASSERT_TRUE(totals.valid);
+  TEST_ASSERT_TRUE(totals.consumptionT1 == 0.0);
+  TEST_ASSERT_TRUE(totals.totalImportedKWh() == 24860.350);
+}
+
 void test_parse_invalid_telegram_wrong_start(void) {
   P1Data data = P1Reader::parseTelegram(String(INVALID_TELEGRAM_WRONG_START));
   

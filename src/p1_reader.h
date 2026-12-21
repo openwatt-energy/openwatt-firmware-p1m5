@@ -21,16 +21,55 @@ struct P1Data {
   uint8_t tariffIndicator = 0;
 
   // Energy consumption/production (kWh) - 5 tariff periods supported
-  float consumptionT1 = 0.0;  // 1-0:1.8.1
-  float consumptionT2 = 0.0;  // 1-0:1.8.2
-  float consumptionT3 = 0.0;  // 1-0:1.8.3
-  float consumptionT4 = 0.0;  // 1-0:1.8.4
-  float consumptionT5 = 0.0;  // 1-0:1.8.5
-  float productionT1 = 0.0;   // 1-0:2.8.1
-  float productionT2 = 0.0;   // 1-0:2.8.2
-  float productionT3 = 0.0;   // 1-0:2.8.3
-  float productionT4 = 0.0;   // 1-0:2.8.4
-  float productionT5 = 0.0;   // 1-0:2.8.5
+  double consumptionT1 = 0.0;  // 1-0:1.8.1
+  double consumptionT2 = 0.0;  // 1-0:1.8.2
+  double consumptionT3 = 0.0;  // 1-0:1.8.3
+  double consumptionT4 = 0.0;  // 1-0:1.8.4
+  double consumptionT5 = 0.0;  // 1-0:1.8.5
+  double productionT1 = 0.0;   // 1-0:2.8.1
+  double productionT2 = 0.0;   // 1-0:2.8.2
+  double productionT3 = 0.0;   // 1-0:2.8.3
+  double productionT4 = 0.0;   // 1-0:2.8.4
+  double productionT5 = 0.0;   // 1-0:2.8.5
+
+  double consumptionTotalKWh = 0.0;
+  bool hasConsumptionTotal = false;
+  double productionTotalKWh = 0.0;
+  bool hasProductionTotal = false;
+
+  uint16_t energyTariffMask = 0;
+
+  void mergeEnergyFrom(const P1Data& incoming) {
+    if (incoming.hasConsumptionTotal) {
+      consumptionTotalKWh = incoming.consumptionTotalKWh;
+      hasConsumptionTotal = true;
+    }
+    if (incoming.hasProductionTotal) {
+      productionTotalKWh = incoming.productionTotalKWh;
+      hasProductionTotal = true;
+    }
+    if (incoming.energyTariffMask & (1u << 0)) consumptionT1 = incoming.consumptionT1;
+    if (incoming.energyTariffMask & (1u << 1)) consumptionT2 = incoming.consumptionT2;
+    if (incoming.energyTariffMask & (1u << 2)) consumptionT3 = incoming.consumptionT3;
+    if (incoming.energyTariffMask & (1u << 3)) consumptionT4 = incoming.consumptionT4;
+    if (incoming.energyTariffMask & (1u << 4)) consumptionT5 = incoming.consumptionT5;
+    if (incoming.energyTariffMask & (1u << 5)) productionT1 = incoming.productionT1;
+    if (incoming.energyTariffMask & (1u << 6)) productionT2 = incoming.productionT2;
+    if (incoming.energyTariffMask & (1u << 7)) productionT3 = incoming.productionT3;
+    if (incoming.energyTariffMask & (1u << 8)) productionT4 = incoming.productionT4;
+    if (incoming.energyTariffMask & (1u << 9)) productionT5 = incoming.productionT5;
+    energyTariffMask |= incoming.energyTariffMask;
+  }
+
+  double totalImportedKWh() const {
+    return hasConsumptionTotal ? consumptionTotalKWh :
+           consumptionT1 + consumptionT2 + consumptionT3 + consumptionT4 + consumptionT5;
+  }
+
+  double totalExportedKWh() const {
+    return hasProductionTotal ? productionTotalKWh :
+           productionT1 + productionT2 + productionT3 + productionT4 + productionT5;
+  }
 
   // Instantaneous power (kW)
   float powerConsumed = 0.0;  // 1-0:1.7.0 - total import

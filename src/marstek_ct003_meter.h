@@ -35,15 +35,19 @@ inline MarstekCT003::Grid makeCT003Grid(const P1Data& data, const P1Data& counte
     grid.phaseMask |= 1;
   }
 
-  const auto energyUnits = [](float kWh) -> uint32_t {
-    const double units = std::round(double(kWh) * 10000.0);
+  const auto energyUnits = [](double kWh) -> uint32_t {
+    const double units = std::round(kWh * 10000.0);
     if (!std::isfinite(units) || units < 0 || units > std::numeric_limits<uint32_t>::max()) return 0;
     return static_cast<uint32_t>(units);
   };
 
-  grid.energy[0] = energyUnits(counters.consumptionT1);
+  const bool splitImport = counters.energyTariffMask & 0x1f;
+  const bool splitExport = counters.energyTariffMask & 0x3e0;
+  grid.energy[0] = energyUnits(counters.hasConsumptionTotal && !splitImport ?
+                               counters.consumptionTotalKWh : counters.consumptionT1);
   grid.energy[1] = energyUnits(counters.consumptionT2);
-  grid.energy[2] = energyUnits(counters.productionT1);
+  grid.energy[2] = energyUnits(counters.hasProductionTotal && !splitExport ?
+                               counters.productionTotalKWh : counters.productionT1);
   grid.energy[3] = energyUnits(counters.productionT2);
   return grid;
 }

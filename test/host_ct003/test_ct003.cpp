@@ -161,6 +161,11 @@ static void checkMeterData() {
   auto grid = makeCT003Grid(data, data);
   assert(grid.valid && grid.totalW == -185 && grid.phaseMask == 1 && grid.phaseW[0] == -185);
   assert(grid.energy[0] == 12340);
+  data.consumptionT1 = 12555.733;
+  assert(makeCT003Grid(data, data).energy[0] == 125557330);
+  data.powerConsumed = 0.580f;
+  assert(makeCT003Grid(data, data).totalW == 145);
+  data.powerConsumed = 0.250f;
 
   data.voltageL2 = 229;
   data.powerImportL1 = 0.250f;
@@ -168,6 +173,11 @@ static void checkMeterData() {
   data.powerExportL2 = 0.435f;
   grid = makeCT003Grid(data, data);
   assert(grid.valid && grid.phaseMask == 2 && grid.phaseW[0] == 0 && grid.phaseW[1] == -435);
+  data.powerImportL1 = 0.250f;
+  data.powerExportL1 = 0.000f;
+  grid = makeCT003Grid(data, data);
+  assert(grid.valid && grid.totalW == -185 && grid.phaseMask == 3);
+  assert(grid.phaseW[0] == 250 && grid.phaseW[1] == -435);
 }
 
 int main() {

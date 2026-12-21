@@ -601,10 +601,7 @@ void onP1DataReceived(const P1Data& data) {
   if (data.equipmentId.length() > 0) latestData.equipmentId = data.equipmentId;
   if (data.timestamp.length() > 0) latestData.timestamp = data.timestamp;
   if (data.tariffIndicator > 0) latestData.tariffIndicator = data.tariffIndicator;
-  if (data.consumptionT1 > 0) latestData.consumptionT1 = data.consumptionT1;
-  if (data.consumptionT2 > 0) latestData.consumptionT2 = data.consumptionT2;
-  if (data.productionT1 > 0) latestData.productionT1 = data.productionT1;
-  if (data.productionT2 > 0) latestData.productionT2 = data.productionT2;
+  latestData.mergeEnergyFrom(data);
   if (data.powerConsumed >= 0) latestData.powerConsumed = data.powerConsumed;
   if (data.powerProduced >= 0) latestData.powerProduced = data.powerProduced;
   if (data.powerImportL1 >= 0) latestData.powerImportL1 = data.powerImportL1;
@@ -671,12 +668,16 @@ static String serializeLiveData(const P1Data& data) {
   doc["0-0:96.14.0"] = data.tariffIndicator;
 
   // Energy consumption/production (kWh)
+  if (data.hasConsumptionTotal) doc["1-0:1.8.0"] = data.consumptionTotalKWh;
+  if (data.hasProductionTotal) doc["1-0:2.8.0"] = data.productionTotalKWh;
   doc["1-0:1.8.1"] = data.consumptionT1;
   doc["1-0:2.8.1"] = data.productionT1;
   doc["1-0:1.8.2"] = data.consumptionT2;
   doc["1-0:2.8.2"] = data.productionT2;
 
   // Instantaneous power (kW) - total and per-phase
+  doc["total_power_import_kwh"] = data.totalImportedKWh();
+  doc["total_power_export_kwh"] = data.totalExportedKWh();
   doc["1-0:1.7.0"] = data.powerConsumed;
   doc["1-0:2.7.0"] = data.powerProduced;
   doc["1-0:1.4.0"] = data.avgDemand;

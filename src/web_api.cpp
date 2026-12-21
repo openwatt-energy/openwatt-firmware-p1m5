@@ -215,6 +215,10 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     doc["1-0:2.8.1"] = d.productionT1;
     doc["1-0:1.8.2"] = d.consumptionT2;
     doc["1-0:2.8.2"] = d.productionT2;
+    if (d.hasConsumptionTotal) doc["1-0:1.8.0"] = d.consumptionTotalKWh;
+    if (d.hasProductionTotal) doc["1-0:2.8.0"] = d.productionTotalKWh;
+    doc["total_power_import_kwh"] = d.totalImportedKWh();
+    doc["total_power_export_kwh"] = d.totalExportedKWh();
     doc["1-0:1.7.0"] = d.powerConsumed;
     doc["1-0:2.7.0"] = d.powerProduced;
     doc["1-0:1.4.0"] = d.avgDemand;
@@ -271,7 +275,7 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     doc["active_tariff"] = d.tariffIndicator;
 
     // Energy totals (kWh)
-    doc["total_power_import_kwh"] = d.consumptionT1 + d.consumptionT2 + d.consumptionT3 + d.consumptionT4 + d.consumptionT5;
+    doc["total_power_import_kwh"] = d.totalImportedKWh();
     doc["total_power_import_t1_kwh"] = d.consumptionT1;
     doc["total_power_import_t2_kwh"] = d.consumptionT2;
     // Optional tariff periods (only include if present)
@@ -279,7 +283,7 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     if (d.consumptionT4 > 0) doc["total_power_import_t4_kwh"] = d.consumptionT4;
     if (d.consumptionT5 > 0) doc["total_power_import_t5_kwh"] = d.consumptionT5;
 
-    doc["total_power_export_kwh"] = d.productionT1 + d.productionT2 + d.productionT3 + d.productionT4 + d.productionT5;
+    doc["total_power_export_kwh"] = d.totalExportedKWh();
     doc["total_power_export_t1_kwh"] = d.productionT1;
     doc["total_power_export_t2_kwh"] = d.productionT2;
     // Optional production tariff periods (only include if present)

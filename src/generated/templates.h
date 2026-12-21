@@ -141,8 +141,8 @@ R"rawliteral(</div></div>
         const prod2=(data['1-0:2.8.2']||0);
         document.getElementById('powerImport').textContent=importKw.toFixed(3);
         document.getElementById('powerExport').textContent=exportKw.toFixed(3);
-        document.getElementById('totalCons').textContent=(cons1+cons2).toFixed(1);
-        document.getElementById('totalProd').textContent=(prod1+prod2).toFixed(1);
+        document.getElementById('totalCons').textContent=(data.total_power_import_kwh ?? (cons1 + cons2)).toFixed(1);
+        document.getElementById('totalProd').textContent=(data.total_power_export_kwh ?? (prod1 + prod2)).toFixed(1);
         let meterHtml='<div class="space-y-4">';
         meterHtml+='<div class="border-b border-gray-700 pb-3"><h3 class="text-orange-400 font-semibold mb-2">Identification</h3>';
         meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Meter ID (ASCII)</span><span class="text-emerald-400">'+meterId+'</span></div>';
