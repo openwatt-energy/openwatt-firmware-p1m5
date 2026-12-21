@@ -22,11 +22,16 @@
 
 // Firmware version (bump on release: minor = features, patch = fixes)
 #define FIRMWARE_VERSION_BASE "v1.1.0-rc3"
+#if ENABLE_MARSTEK_CT003
+  #define FIRMWARE_FEATURE_SUFFIX "-ct003"
+#else
+  #define FIRMWARE_FEATURE_SUFFIX ""
+#endif
 
 #ifdef FIRMWARE_VERSION_SUFFIX
-  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_VERSION_SUFFIX
+  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_FEATURE_SUFFIX FIRMWARE_VERSION_SUFFIX
 #else
-  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE "-ow"
+  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_FEATURE_SUFFIX "-ow"
 #endif
 
 // Customer settings - use defaults if not using customer config

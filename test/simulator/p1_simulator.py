@@ -15,12 +15,12 @@ def calculate_crc16(data: bytes) -> int:
   """Calculate CRC16 checksum for P1 telegram."""
   crc = 0
   for byte in data:
-    crc ^= (byte << 8)
+    crc ^= byte
     for _ in range(8):
-      if crc & 0x8000:
-        crc = (crc << 1) ^ 0x1021
+      if crc & 1:
+        crc = (crc >> 1) ^ 0xA001
       else:
-        crc <<= 1
+        crc >>= 1
     crc &= 0xFFFF
   return crc
 
@@ -60,7 +60,7 @@ def generate_telegram(
     "0-0:96.13.1()",
     "0-0:96.13.0()",
     f"1-0:1.4.0({power_consumed:06.3f}*kW)",
-    f"1-0:1.6.0({power_consumed:06.3f}*kW)({time.strftime('%y%m%d%H%M%S')}W)",
+    f"1-0:1.6.0({time.strftime('%y%m%d%H%M%S')}W)({power_consumed:06.3f}*kW)",
     f"0-0:98.1.0({power_consumed * 2:06.3f}*kW)",
   ]
   

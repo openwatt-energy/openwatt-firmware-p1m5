@@ -1,12 +1,18 @@
+#include <cstring>
 #include "config.h"  // ENABLE_P1_READER - must be set before p1_reader.h
 #include "p1_reader.h"
 #include "p1_dispatch.h"
 #include "serial_console.h"
+#include "debug_logger.h"
 #include "dlms_decrypt.h"
 #include <HardwareSerial.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <nvs.h>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
 
 // Plan-d-io P1-dongle hardware uses Serial1 on GPIO 21/22
 #define P1_UART_NUM      1
@@ -18,7 +24,16 @@
 
 // Feature flag is defined in p1_reader.h
 
-bool P1Reader::meterConnected = false;
+static std::atomic<unsigned long> lastValidTelegramMs{0};
+static std::atomic<bool> meterHasRecentData{false};
+static StaticSemaphore_t rawTelegramMutexStorage;
+static std::atomic<SemaphoreHandle_t> rawTelegramMutex{nullptr};
+
+static void reportValidTelegram() {
+  lastValidTelegramMs.store(millis());
+  meterHasRecentData.store(true);
+}
+
 unsigned long P1Reader::bytesReceived = 0;
 String P1Reader::lastRawTelegram = "";
 unsigned long P1Reader::telegramCount = 0;
@@ -40,6 +55,61 @@ static float extractFloatValue(const String& line) {
 
   String valueStr = line.substring(startIdx + 1, endIdx);
   return valueStr.toFloat();
+}
+
+static bool parseEnergyRegister(const String& line, P1Data& data) {
+  const char* text = line.c_str();
+  if (line.length() < 16 || std::strncmp(text, "1-0:", 4) != 0 ||
+      (text[4] != '1' && text[4] != '2') || std::strncmp(text + 5, ".8.", 3) != 0 ||
+      text[8] < '0' || text[8] > '5' || text[9] != '(') return false;
+
+  const char* valueStart = text + 10;
+  const char* cursor = valueStart;
+  while (*cursor >= '0' && *cursor <= '9') ++cursor;
+  if (cursor == valueStart) return false;
+  if (*cursor == '.') {
+    const char* fraction = ++cursor;
+    while (*cursor >= '0' && *cursor <= '9') ++cursor;
+    if (cursor == fraction) return false;
+  }
+  if (std::strcmp(cursor, "*kWh)") != 0) return false;
+  const double kWh = std::strtod(valueStart, nullptr);
+  if (!std::isfinite(kWh)) return false;
+
+  const bool importing = text[4] == '1';
+  const unsigned tariff = text[8] - '0';
+  if (tariff == 0) {
+    (importing ? data.consumptionTotalKWh : data.productionTotalKWh) = kWh;
+    (importing ? data.hasConsumptionTotal : data.hasProductionTotal) = true;
+    return true;
+  }
+
+  double* const tariffs[] = {&data.consumptionT1, &data.consumptionT2, &data.consumptionT3,
+                            &data.consumptionT4, &data.consumptionT5, &data.productionT1,
+                            &data.productionT2, &data.productionT3, &data.productionT4,
+                            &data.productionT5};
+  const unsigned index = (importing ? 0 : 5) + tariff - 1;
+  *tariffs[index] = kWh;
+  data.energyTariffMask |= 1u << index;
+  return true;
+}
+
+// A negative result denotes a missing or malformed nonnegative measurement.
+static float extractMeasurement(const String& line, const char* unitSuffix) {
+  const int start = line.indexOf('(');
+  const int end = line.indexOf('*');
+  if (start < 0 || end <= start + 1 || !line.substring(end).equals(unitSuffix)) {
+    return -1.0f;
+  }
+
+  const String value = line.substring(start + 1, end);
+  const char* begin = value.c_str();
+  char* next = nullptr;
+  const float measurement = std::strtof(begin, &next);
+  if (next == begin || next != begin + value.length() || !std::isfinite(measurement) || measurement < 0) {
+    return -1.0f;
+  }
+  return measurement;
 }
 
 static String extractStringValue(const String& line) {
@@ -65,16 +135,16 @@ static int extractIntValue(const String& line) {
   return valueStr.toInt();
 }
 
-// Calculate CRC16 checksum for P1 telegram validation
+// DSMR 5.0.2 uses reflected CRC-16/ARC with initial value zero.
 static uint16_t calculateCRC16(const char* data, size_t len) {
   uint16_t crc = 0;
   for (size_t i = 0; i < len; i++) {
-    crc ^= (uint16_t)data[i] << 8;
+    crc ^= static_cast<uint8_t>(data[i]);
     for (int j = 0; j < 8; j++) {
-      if (crc & 0x8000) {
-        crc = (crc << 1) ^ 0x1021;
+      if (crc & 1) {
+        crc = (crc >> 1) ^ 0xA001;
       } else {
-        crc <<= 1;
+        crc >>= 1;
       }
     }
   }
@@ -112,16 +182,20 @@ static bool validateCRC(const String& telegram) {
     receivedCRC = (receivedCRC << 4) | nibble;
   }
 
-  // Calculate CRC for telegram up to '!' (excluding CRC itself)
-  String telegramWithoutCRC = telegram.substring(0, crcIdx + 1);
-  uint16_t calculatedCRC = calculateCRC16(telegramWithoutCRC.c_str(), telegramWithoutCRC.length());
-
-  return (calculatedCRC == receivedCRC);
+  for (size_t i = crcIdx + 5; i < telegram.length(); ++i) {
+    if (telegram[i] != '\r' && telegram[i] != '\n') {
+      return false;
+    }
+  }
+  return calculateCRC16(telegram.c_str(), crcIdx + 1) == receivedCRC;
 }
 
 P1Data P1Reader::parseTelegram(const String& telegram) {
+  return parseTelegram(telegram, false);
+}
+
+P1Data P1Reader::parseTelegram(const String& telegram, bool authenticated) {
   P1Data data;
-  data.valid = false;
 
   // Validate telegram starts with '/'
   if (telegram.length() == 0 || telegram[0] != '/') {
@@ -129,11 +203,17 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
     return data;
   }
 
-  // Validate CRC checksum (log warning but don't fail - some meters have different CRC implementations)
-  if (!validateCRC(telegram)) {
-    SerialConsole::println("Warning: CRC checksum mismatch - accepting telegram anyway");
-    // Continue parsing even if CRC fails - some Belgian meters use different CRC methods
+  // The encrypted DLMS path already authenticates the payload with AES-GCM.
+  if (!authenticated && !validateCRC(telegram)) {
+    SerialConsole::println("[P1] Telegram rejected: missing or invalid DSMR CRC");
+    return data;
   }
+
+  data.voltageL1 = data.voltageL2 = data.voltageL3 = -1.0f;
+  data.currentL1 = data.currentL2 = data.currentL3 = -1.0f;
+  data.powerConsumed = data.powerProduced = -1.0f;
+  data.powerImportL1 = data.powerImportL2 = data.powerImportL3 = -1.0f;
+  data.powerExportL1 = data.powerExportL2 = data.powerExportL3 = -1.0f;
 
   // Handle both \r\n and \n line endings
   String normalizedTelegram = telegram;
@@ -170,67 +250,30 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
 
     if (line.indexOf("0-0:96.1.1(") != -1) {
       data.equipmentId = extractStringValue(line);
-      SerialConsole::println("  -> Equipment ID: " + data.equipmentId);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Equipment ID: " + data.equipmentId).c_str());
     }
     else if (line.indexOf("0-0:1.0.0(") != -1) {
       data.timestamp = extractStringValue(line);
-      SerialConsole::println("  -> Timestamp: " + data.timestamp);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Timestamp: " + data.timestamp).c_str());
     }
     else if (line.indexOf("0-0:96.14.0(") != -1) {
       data.tariffIndicator = extractStringValue(line).toInt();
-      SerialConsole::println("  -> Tariff: " + String(data.tariffIndicator));
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Tariff: " + String(data.tariffIndicator)).c_str());
     }
-    else if (line.indexOf("1-0:1.8.1(") != -1 || line.indexOf("1-0:1.8.0(") != -1) {
-      data.consumptionT1 = extractFloatValue(line);
-      SerialConsole::println("  -> Consumption T1 (or Total): " + String(data.consumptionT1));
-    }
-    else if (line.indexOf("1-0:2.8.1(") != -1 || line.indexOf("1-0:2.8.0(") != -1) {
-      data.productionT1 = extractFloatValue(line);
-      SerialConsole::println("  -> Production T1 (or Total): " + String(data.productionT1));
-    }
-    else if (line.indexOf("1-0:1.8.2(") != -1) {
-      data.consumptionT2 = extractFloatValue(line);
-      SerialConsole::println("  -> Consumption T2: " + String(data.consumptionT2));
-    }
-    else if (line.indexOf("1-0:1.8.3(") != -1) {
-      data.consumptionT3 = extractFloatValue(line);
-      SerialConsole::println("  -> Consumption T3: " + String(data.consumptionT3));
-    }
-    else if (line.indexOf("1-0:1.8.4(") != -1) {
-      data.consumptionT4 = extractFloatValue(line);
-      SerialConsole::println("  -> Consumption T4: " + String(data.consumptionT4));
-    }
-    else if (line.indexOf("1-0:1.8.5(") != -1) {
-      data.consumptionT5 = extractFloatValue(line);
-      SerialConsole::println("  -> Consumption T5: " + String(data.consumptionT5));
-    }
-    else if (line.indexOf("1-0:2.8.2(") != -1) {
-      data.productionT2 = extractFloatValue(line);
-      SerialConsole::println("  -> Production T2: " + String(data.productionT2));
-    }
-    else if (line.indexOf("1-0:2.8.3(") != -1) {
-      data.productionT3 = extractFloatValue(line);
-      SerialConsole::println("  -> Production T3: " + String(data.productionT3));
-    }
-    else if (line.indexOf("1-0:2.8.4(") != -1) {
-      data.productionT4 = extractFloatValue(line);
-      SerialConsole::println("  -> Production T4: " + String(data.productionT4));
-    }
-    else if (line.indexOf("1-0:2.8.5(") != -1) {
-      data.productionT5 = extractFloatValue(line);
-      SerialConsole::println("  -> Production T5: " + String(data.productionT5));
+    else if (parseEnergyRegister(line, data)) {
+      // Energy and tariff presence are recorded together.
     }
     else if (line.indexOf("1-0:1.7.0(") != -1) {
-      data.powerConsumed = extractFloatValue(line);
-      SerialConsole::println("  -> Power Consumed: " + String(data.powerConsumed));
+      data.powerConsumed = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Consumed: " + String(data.powerConsumed)).c_str());
     }
     else if (line.indexOf("1-0:2.7.0(") != -1) {
-      data.powerProduced = extractFloatValue(line);
-      SerialConsole::println("  -> Power Produced: " + String(data.powerProduced));
+      data.powerProduced = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Produced: " + String(data.powerProduced)).c_str());
     }
     else if (line.indexOf("1-0:1.4.0(") != -1) {
       data.avgDemand = extractFloatValue(line);
-      SerialConsole::println("  -> Avg Demand: " + String(data.avgDemand));
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Avg Demand: " + String(data.avgDemand)).c_str());
     }
     else if (line.indexOf("0-0:98.1.0(") != -1) {
       data.maxDemand13M = extractFloatValue(line);
@@ -238,86 +281,77 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
     // Additional OBIS codes for complete Fluvius meter support
     else if (line.indexOf("0-0:96.1.4(") != -1) {
       data.meterModel = extractStringValue(line);
-      SerialConsole::println("  -> Meter Model: " + data.meterModel);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Meter Model: " + data.meterModel).c_str());
     }
     else if (line.indexOf("1-0:94.32.1(") != -1) {
       data.meterVersion = extractStringValue(line);
-      SerialConsole::println("  -> Meter Version: " + data.meterVersion);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Meter Version: " + data.meterVersion).c_str());
     }
     else if (line.indexOf("0-0:96.1.2(") != -1) {
       data.secondId = extractStringValue(line);
-      SerialConsole::println("  -> Second ID: " + data.secondId);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Second ID: " + data.secondId).c_str());
     }
     else if (line.indexOf("0-0:96.13.0(") != -1) {
       data.textMessage = extractStringValue(line);
-      SerialConsole::println("  -> Text Message: " + data.textMessage);
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Text Message: " + data.textMessage).c_str());
     }
     // Voltage readings (3 phases)
     else if (line.indexOf("1-0:32.7.0(") != -1) {
-      data.voltageL1 = extractFloatValue(line);
-      SerialConsole::println("  -> Voltage L1: " + String(data.voltageL1) + " V");
+      data.voltageL1 = extractMeasurement(line, "*V)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Voltage L1: " + String(data.voltageL1) + " V").c_str());
     }
     else if (line.indexOf("1-0:52.7.0(") != -1) {
-      data.voltageL2 = extractFloatValue(line);
-      SerialConsole::println("  -> Voltage L2: " + String(data.voltageL2) + " V");
+      data.voltageL2 = extractMeasurement(line, "*V)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Voltage L2: " + String(data.voltageL2) + " V").c_str());
     }
     else if (line.indexOf("1-0:72.7.0(") != -1) {
-      data.voltageL3 = extractFloatValue(line);
-      SerialConsole::println("  -> Voltage L3: " + String(data.voltageL3) + " V");
+      data.voltageL3 = extractMeasurement(line, "*V)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Voltage L3: " + String(data.voltageL3) + " V").c_str());
     }
     // Current readings (3 phases)
     else if (line.indexOf("1-0:31.7.0(") != -1) {
-      data.currentL1 = extractFloatValue(line);
-      SerialConsole::println("  -> Current L1: " + String(data.currentL1) + " A");
+      data.currentL1 = extractMeasurement(line, "*A)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Current L1: " + String(data.currentL1) + " A").c_str());
     }
     else if (line.indexOf("1-0:51.7.0(") != -1) {
-      data.currentL2 = extractFloatValue(line);
-      SerialConsole::println("  -> Current L2: " + String(data.currentL2) + " A");
+      data.currentL2 = extractMeasurement(line, "*A)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Current L2: " + String(data.currentL2) + " A").c_str());
     }
     else if (line.indexOf("1-0:71.7.0(") != -1) {
-      data.currentL3 = extractFloatValue(line);
-      SerialConsole::println("  -> Current L3: " + String(data.currentL3) + " A");
-    }
-    // Total power
-    else if (line.indexOf("1-0:1.7.0(") != -1) {
-      data.powerConsumed = extractFloatValue(line);
-      SerialConsole::println("  -> Total Import: " + String(data.powerConsumed) + " kW");
-    }
-    else if (line.indexOf("1-0:2.7.0(") != -1) {
-      data.powerProduced = extractFloatValue(line);
-      SerialConsole::println("  -> Total Export: " + String(data.powerProduced) + " kW");
+      data.currentL3 = extractMeasurement(line, "*A)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Current L3: " + String(data.currentL3) + " A").c_str());
     }
     // Power readings (3 phases) - ISk5/Fluvius specific
     else if (line.indexOf("1-0:61.7.0(") != -1) {
-      data.powerImportL3 = extractFloatValue(line);  // L3 import
-      SerialConsole::println("  -> Power Import L3: " + String(data.powerImportL3) + " kW");
+      data.powerImportL3 = extractMeasurement(line, "*kW)");  // L3 import
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Import L3: " + String(data.powerImportL3) + " kW").c_str());
     }
     // Power import per phase (kW)
     else if (line.indexOf("1-0:21.7.0(") != -1) {
-      data.powerImportL1 = extractFloatValue(line);
-      SerialConsole::println("  -> Power Import L1: " + String(data.powerImportL1) + " kW");
+      data.powerImportL1 = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Import L1: " + String(data.powerImportL1) + " kW").c_str());
     }
     else if (line.indexOf("1-0:41.7.0(") != -1) {
-      data.powerImportL2 = extractFloatValue(line);
-      SerialConsole::println("  -> Power Import L2: " + String(data.powerImportL2) + " kW");
+      data.powerImportL2 = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Import L2: " + String(data.powerImportL2) + " kW").c_str());
     }
     // Power export per phase (kW) - for solar production
     else if (line.indexOf("1-0:22.7.0(") != -1) {
-      data.powerExportL1 = extractFloatValue(line);
-      SerialConsole::println("  -> Power Export L1: " + String(data.powerExportL1) + " kW");
+      data.powerExportL1 = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Export L1: " + String(data.powerExportL1) + " kW").c_str());
     }
     else if (line.indexOf("1-0:42.7.0(") != -1) {
-      data.powerExportL2 = extractFloatValue(line);
-      SerialConsole::println("  -> Power Export L2: " + String(data.powerExportL2) + " kW");
+      data.powerExportL2 = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Export L2: " + String(data.powerExportL2) + " kW").c_str());
     }
     else if (line.indexOf("1-0:62.7.0(") != -1) {
-      data.powerExportL3 = extractFloatValue(line);
-      SerialConsole::println("  -> Power Export L3: " + String(data.powerExportL3) + " kW");
+      data.powerExportL3 = extractMeasurement(line, "*kW)");
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Power Export L3: " + String(data.powerExportL3) + " kW").c_str());
     }
     // Switch position
     else if (line.indexOf("0-0:96.3.10(") != -1) {
       data.switchPosition = extractIntValue(line);
-      SerialConsole::println("  -> Switch Position: " + String(data.switchPosition));
+      LOG_DEBUG(MODULE_P1, "%s", ("  -> Switch Position: " + String(data.switchPosition)).c_str());
     }
     // Extended Data (Luxembourg/Smarty)
     else if (line.indexOf("1-0:3.8.0(") != -1) {
@@ -394,19 +428,19 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
 
       if (firstParen != -1 && firstClose != -1) {
         data.maxDemandTimestamp = line.substring(firstParen + 1, firstClose);
-        SerialConsole::println("  -> Max Demand Timestamp: " + data.maxDemandTimestamp);
+        LOG_DEBUG(MODULE_P1, "%s", ("  -> Max Demand Timestamp: " + data.maxDemandTimestamp).c_str());
       }
       if (secondParen != -1 && starIdx != -1) {
         String valueStr = line.substring(secondParen + 1, starIdx);
         data.maxDemandMonth = valueStr.toFloat();
-        SerialConsole::println("  -> Max Demand Value: " + String(data.maxDemandMonth) + " kW");
+        LOG_DEBUG(MODULE_P1, "%s", ("  -> Max Demand Value: " + String(data.maxDemandMonth) + " kW").c_str());
       }
     }
     // Unknown OBIS codes - log for debugging (max 20 unique codes per telegram to avoid spam)
     else if (line.length() > 0 && lineCount <= 20) {
       // Check if it looks like an OBIS code (contains ':' and '(')
       if (line.indexOf(':') != -1 && line.indexOf('(') != -1) {
-        SerialConsole::println("  -> UNPARSED: " + line);
+        LOG_DEBUG(MODULE_P1, "%s", ("  -> UNPARSED: " + line).c_str());
       }
     }
 
@@ -420,20 +454,24 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
   }
 
   // Calculate total current from individual phases
-  data.currentTotal = data.currentL1 + data.currentL2 + data.currentL3;
+  data.currentTotal = max(0.0f, data.currentL1) + max(0.0f, data.currentL2) + max(0.0f, data.currentL3);
   if (data.currentTotal > 0) {
-    SerialConsole::println("  -> Total Current: " + String(data.currentTotal) + " A");
+    LOG_DEBUG(MODULE_P1, "%s", ("  -> Total Current: " + String(data.currentTotal) + " A").c_str());
   }
 
-  // Validate we got at least some data - be lenient for Fluvius meters
-  bool hasAnyData = (data.equipmentId.length() > 0 || data.timestamp.length() > 0 ||
-                     data.consumptionT1 > 0 || data.consumptionT2 > 0 ||
-                     data.productionT1 > 0 || data.productionT2 > 0);
+  // Meter identity and timestamp alone do not demonstrate usable measurements.
+  bool hasAnyData = (data.energyTariffMask != 0 || data.hasConsumptionTotal ||
+                     data.hasProductionTotal ||
+                     data.voltageL1 >= 0 || data.voltageL2 >= 0 || data.voltageL3 >= 0 ||
+                     data.currentL1 >= 0 || data.currentL2 >= 0 || data.currentL3 >= 0 ||
+                     data.powerConsumed >= 0 || data.powerProduced >= 0 ||
+                     data.powerImportL1 >= 0 || data.powerImportL2 >= 0 || data.powerImportL3 >= 0 ||
+                     data.powerExportL1 >= 0 || data.powerExportL2 >= 0 || data.powerExportL3 >= 0);
 
   if (!hasAnyData) {
     SerialConsole::println("Warning: Telegram parsed but no data found");
   } else {
-    SerialConsole::println("Parsed - Equipment: " + data.equipmentId + " T1: " + String(data.consumptionT1) + " T2: " + String(data.consumptionT2));
+    LOG_DEBUG(MODULE_P1, "%s", ("Parsed - Equipment: " + data.equipmentId + " T1: " + String(data.consumptionT1) + " T2: " + String(data.consumptionT2)).c_str());
   }
 
   data.valid = hasAnyData;
@@ -454,6 +492,11 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
   const unsigned long TELEGRAM_TIMEOUT = 5000;  // 5 second timeout
 
   while (true) {
+    if (meterHasRecentData.load() && !isConnected()) {
+      meterHasRecentData.store(false);
+      SerialConsole::println("[P1] No valid meter data for more than 10 seconds");
+    }
+
     // Feed watchdog frequently but check serial more aggressively
     yield();
 
@@ -499,7 +542,7 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
         SerialConsole::println("[SNIFFER] Hex: " + hexString.substring(0, 64) + "...");
 
         // Always store and publish raw hex for raw debug mode
-        lastRawTelegram = hexString;
+        storeRawTelegram(hexString);
         telegramCount++;
 
         // Check if this is an encrypted DLMS frame (starts with 0xDB)
@@ -554,9 +597,10 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
               SerialConsole::println("[DLMS] First 100 chars: " + decryptedTelegram.substring(0, 100));
 
               // Parse the decrypted telegram
-              P1Data data = parseTelegram(decryptedTelegram);
+              P1Data data = parseTelegram(decryptedTelegram, true);
 
               if (data.valid) {
+                reportValidTelegram();
                 SerialConsole::println("[DLMS] ✅ Successfully parsed decrypted telegram!");
                 // Publish both: raw hex via snifferData + parsed data via onP1DataReceived
                 P1Data snifferData;
@@ -592,7 +636,6 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
         // Reset state
         receiving = false;
         telegramLen = 0;
-        meterConnected = true;
       }
 
       // Small delay before next sniff
@@ -602,7 +645,7 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
 
     // Read all available bytes in a tight loop (don't delay between bytes)
     while (Serial1.available() > 0) {
-      char c = Serial1.read();
+      const uint8_t c = Serial1.read();
       bytesReceived++;
       lastCharTime = millis();
 
@@ -679,11 +722,12 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
             }
 
             telegramCount++;
-            lastRawTelegram = decryptedTelegram;
+            storeRawTelegram(decryptedTelegram);
 
-            P1Data data = parseTelegram(decryptedTelegram);
+            P1Data data = parseTelegram(decryptedTelegram, true);
 
             if (data.valid) {
+              reportValidTelegram();
               if (telegramCount % 10 == 0) {
                 SerialConsole::println("[DLMS] ✅ Telegram #" + String(telegramCount) + " decrypted and parsed successfully");
               }
@@ -696,7 +740,6 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
           }
         }
 
-        meterConnected = true;
         receiving = false;
         telegramLen = 0;
         continue;  // Skip normal processing
@@ -709,7 +752,7 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
           static unsigned long lastTelegramTime = 0;
           if (lastTelegramTime > 0) {
             unsigned long interval = now - lastTelegramTime;
-            SerialConsole::println("[P1] New telegram started. Interval since last: " + String(interval) + "ms");
+            LOG_DEBUG(MODULE_P1, "%s", ("[P1] New telegram started. Interval since last: " + String(interval) + "ms").c_str());
           }
           lastTelegramTime = now;
         }
@@ -718,7 +761,6 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
         telegram[0] = '/';
         telegram[1] = '\0';
         telegramLen = 1;
-        meterConnected = true;
       }
       else if (receiving && telegramLen < P1_BUFFER_SIZE - 2) {
         telegram[telegramLen++] = c;
@@ -753,11 +795,12 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
             // Complete telegram received, validate and parse
             telegramCount++;
             String telegramStr = String(telegram);
-            lastRawTelegram = telegramStr;  // Store for API access
+            storeRawTelegram(telegramStr);  // Keep rejected frames available for diagnosis.
 
             P1Data data = parseTelegram(telegramStr);
 
             if (data.valid) {
+              reportValidTelegram();
               // Only log every 10th telegram to reduce spam (update ~10 seconds)
               if (telegramCount % 10 == 0) {
                 SerialConsole::println("[P1] Telegram #" + String(telegramCount) + " received (" + String(telegramLen) + " bytes), data valid");
@@ -778,7 +821,6 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
         receiving = false;
         telegramLen = 0;
         telegram[0] = '\0';
-        meterConnected = false;  // Mark as disconnected due to error
       }
     }
 
@@ -790,8 +832,7 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
     // Timeout handling - if we're receiving but no data for 5 seconds, reset
     if (receiving && lastCharTime > 0) {
       unsigned long now = millis();
-      // Handle millis() overflow
-      unsigned long elapsed = (now >= lastCharTime) ? (now - lastCharTime) : (ULONG_MAX - lastCharTime + now);
+      unsigned long elapsed = now - lastCharTime;
 
       if (elapsed > TELEGRAM_TIMEOUT) {
         SerialConsole::println("ERROR: Telegram timeout (" + String(elapsed) + "ms) - resetting");
@@ -799,27 +840,15 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
         telegramLen = 0;
         telegram[0] = '\0';
         lastCharTime = 0;
-        meterConnected = false;  // Mark as disconnected due to timeout
       }
     }
 
-    // Check if meter disconnected (no data for extended period)
-    if (!receiving && meterConnected && lastCharTime > 0) {
-      unsigned long now = millis();
-      unsigned long elapsed = (now >= lastCharTime) ? (now - lastCharTime) : (ULONG_MAX - lastCharTime + now);
-
-      if (elapsed > (TELEGRAM_TIMEOUT * 2)) {
-        // No data for 2x timeout period, consider meter disconnected
-        meterConnected = false;
-        SerialConsole::println("Meter appears disconnected (no data for " + String(elapsed) + "ms)");
-        lastCharTime = 0;
-      }
-    }
   }
 }
 
 void P1Reader::begin() {
   #if ENABLE_P1_READER
+    rawTelegramMutex.store(xSemaphoreCreateMutexStatic(&rawTelegramMutexStorage));
     // Setup trigger pin for continuous meter reading (HIGH = continuous mode)
     pinMode(P1_TRIGGER_PIN, OUTPUT);
     digitalWrite(P1_TRIGGER_PIN, HIGH);
@@ -856,7 +885,7 @@ void P1Reader::loop() {
     lastCheck = millis();
     SerialConsole::println("[P1] Serial1 init from main loop (GPIO 21/22, 115200)...");
     // Initialize Serial1 with larger RX buffer to prevent overflow at 115200 baud
-    Serial1.setRxBufferSize(1024);  // Increase from default 256 to 1024 bytes
+    Serial1.setRxBufferSize(2 * P1_BUFFER_SIZE);
     Serial1.begin(P1_BAUD_RATE, SERIAL_8N1, P1_RX_PIN, P1_TX_PIN);
     delay(100);
     p1SerialInitDone = true;
@@ -865,7 +894,9 @@ void P1Reader::loop() {
 }
 
 bool P1Reader::isConnected() {
-  return meterConnected;
+  if (!meterHasRecentData.load()) return false;
+  const unsigned long lastValid = lastValidTelegramMs.load();
+  return millis() - lastValid <= DATA_TIMEOUT_MS;
 }
 
 unsigned long P1Reader::getBytesReceived() {
@@ -873,7 +904,19 @@ unsigned long P1Reader::getBytesReceived() {
 }
 
 String P1Reader::getLastRawTelegram() {
-  return lastRawTelegram;
+  const SemaphoreHandle_t mutex = rawTelegramMutex.load();
+  if (!mutex) return String();
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const String telegram = lastRawTelegram;
+  xSemaphoreGive(mutex);
+  return telegram;
+}
+
+void P1Reader::storeRawTelegram(const String& telegram) {
+  const SemaphoreHandle_t mutex = rawTelegramMutex.load();
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  lastRawTelegram = telegram;
+  xSemaphoreGive(mutex);
 }
 
 unsigned long P1Reader::getTelegramCount() {

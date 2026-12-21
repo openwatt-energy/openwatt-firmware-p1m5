@@ -84,12 +84,38 @@
         fetch('/api/system').then(r=>r.json()).then(d=>{document.getElementById('deviceInfo').textContent=d.firmware_version+' | '+d.device_id;});
         function updateStatus(){fetch('/api/state').then(r=>r.json()).then(data=>{if(data.ap_mode){window.location.href='/settings';return;}const set=(id,ok)=>{const el=document.getElementById(id);el.textContent=ok?'Connected':'Disconnected';el.className='inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium '+(ok?'bg-emerald-100 text-emerald-800':'bg-red-100 text-red-800');};set('wifiStatus',data.wifi_connected);set('meterStatus',data.meter_connected);set('mqttStatus',data.cloud_connected);});}updateStatus();setInterval(updateStatus,5000);
         let ws=null;let reconnectTimeout=null;
+        let lastLiveUpdate=0;
+        let snapshotPending=false;
+        async function refreshSnapshot(){
+            if(snapshotPending||Date.now()-lastLiveUpdate<3000)return;
+            snapshotPending=true;
+            const requestedAt=Date.now();
+            try{
+                const response=await fetch('/api/live/snapshot',{cache:'no-store',signal:AbortSignal.timeout(2500)});
+                if(response.ok){
+                    const data=await response.json();
+                    if(lastLiveUpdate<requestedAt)renderMeter(data);
+                }
+            }catch{}finally{snapshotPending=false;}
+        }
+        function escapeHtml(value){
+            const element=document.createElement('span');
+            element.textContent=value;
+            return element.innerHTML;
+        }
         function hexToAscii(hex){if(!hex||hex==='N/A')return'N/A';let result='';for(let i=0;i<hex.length;i+=2){const byte=parseInt(hex.substr(i,2),16);if(byte>=32&&byte<127)result+=String.fromCharCode(byte);}return result||hex;}
         function connect(){const url=(window.location.protocol==='https:'?'wss:':'ws:')+'//'+window.location.host+'/api/live';ws=new WebSocket(url);
         ws.onopen=()=>{document.getElementById('wsIndicator').className='w-2.5 h-2.5 rounded-full bg-emerald-500';document.getElementById('wsStatus').textContent='Connected';document.getElementById('wsStatusBadge').textContent='Connected';document.getElementById('wsStatusBadge').className='inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800';};
         ws.onmessage=(e)=>{
-        const data=JSON.parse(e.data);
-        const meterId=hexToAscii(data['0-0:96.1.1']||'');
+            try{
+                renderMeter(JSON.parse(e.data));
+                lastLiveUpdate=Date.now();
+            }catch{refreshSnapshot();}
+        };
+        ws.onclose=()=>{document.getElementById('wsIndicator').className='w-2.5 h-2.5 rounded-full bg-red-500';document.getElementById('wsStatus').textContent='Disconnected';document.getElementById('wsStatusBadge').textContent='Disconnected';document.getElementById('wsStatusBadge').className='inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800';refreshSnapshot();reconnectTimeout=setTimeout(connect,3000);};
+        }
+        function renderMeter(data){
+        const meterId=escapeHtml(hexToAscii(data['0-0:96.1.1']||''));
         const importKw=(data['1-0:1.7.0']||0);
         const exportKw=(data['1-0:2.7.0']||0);
         const cons1=(data['1-0:1.8.1']||0);
@@ -98,14 +124,14 @@
         const prod2=(data['1-0:2.8.2']||0);
         document.getElementById('powerImport').textContent=importKw.toFixed(3);
         document.getElementById('powerExport').textContent=exportKw.toFixed(3);
-        document.getElementById('totalCons').textContent=(cons1+cons2).toFixed(1);
-        document.getElementById('totalProd').textContent=(prod1+prod2).toFixed(1);
+        document.getElementById('totalCons').textContent=(data.total_power_import_kwh ?? (cons1 + cons2)).toFixed(1);
+        document.getElementById('totalProd').textContent=(data.total_power_export_kwh ?? (prod1 + prod2)).toFixed(1);
         let meterHtml='<div class="space-y-4">';
         meterHtml+='<div class="border-b border-gray-700 pb-3"><h3 class="text-orange-400 font-semibold mb-2">Identification</h3>';
         meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Meter ID (ASCII)</span><span class="text-emerald-400">'+meterId+'</span></div>';
-        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Equipment ID (Hex)</span><span class="text-blue-400">'+(data['0-0:96.1.1']||'N/A')+'</span></div>';
-        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Meter Model</span><span class="text-purple-400">'+(data['0-0:96.1.4']||'N/A')+'</span></div>';
-        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Timestamp</span><span class="text-yellow-400">'+(data['0-0:1.0.0']||'N/A')+'</span></div>';
+        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Equipment ID (Hex)</span><span class="text-blue-400">'+escapeHtml(data['0-0:96.1.1']||'N/A')+'</span></div>';
+        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Meter Model</span><span class="text-purple-400">'+escapeHtml(data['0-0:96.1.4']||'N/A')+'</span></div>';
+        meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Timestamp</span><span class="text-yellow-400">'+escapeHtml(data['0-0:1.0.0']||'N/A')+'</span></div>';
         meterHtml+='<div class="flex justify-between text-gray-400 py-1"><span>Tariff</span><span class="text-pink-400">'+(data['0-0:96.14.0']||'N/A')+'</span></div>';
         meterHtml+='</div>';
         meterHtml+='<div class="border-b border-gray-700 pb-3"><h3 class="text-orange-400 font-semibold mb-2">Power (kW)</h3>';
@@ -136,9 +162,11 @@
         meterHtml+='</div>';
         meterHtml+='</div>';
         document.getElementById('meterData').innerHTML=meterHtml;
-        };
-        ws.onclose=()=>{document.getElementById('wsIndicator').className='w-2.5 h-2.5 rounded-full bg-red-500';document.getElementById('wsStatus').textContent='Disconnected';document.getElementById('wsStatusBadge').textContent='Disconnected';document.getElementById('wsStatusBadge').className='inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800';reconnectTimeout=setTimeout(connect,3000);};
-        };connect();
+        }
+        connect();
+        refreshSnapshot();
+        const snapshotInterval=setInterval(refreshSnapshot,2000);
+        window.addEventListener('beforeunload',()=>clearInterval(snapshotInterval));
         window.addEventListener('beforeunload',()=>{if(ws)ws.close();if(reconnectTimeout)clearTimeout(reconnectTimeout);});
     </script>
 </body>
