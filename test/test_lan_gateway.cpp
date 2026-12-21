@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "lan_config.h"
+#include "lan_discovery_policy.h"
 #include "lan_http_codec.h"
 #include "lan_modbus_codec.h"
 #include "lan_security.h"
@@ -1383,4 +1384,300 @@ void test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration(void) {
     leg.crc32 ^= 1u;
     TEST_ASSERT_FALSE(LanConfig::migrateLegacyV1Blob(
         reinterpret_cast<const uint8_t*>(&leg), sizeof(leg), &migrated));
+}
+
+// ============================================================================
+// 7. Non-Blocking TCP Connect SO_ERROR Classification & Tier 3b HTTP Fallback
+// ============================================================================
+
+namespace {
+
+struct FakeSocketOps {
+    int fdToReturn = 7;
+    bool setNonBlockOk = true;
+    int connectRet = -1;
+    int connectErrno = EINPROGRESS;
+    int selectRet = 1;
+    uint16_t simulatedElapsedMs = 0u;
+    int getsockoptRet = 0;
+    int soError = 0;
+    bool configureOk = true;
+
+    mutable uint16_t lastSelectTimeoutMs = 0u;
+    mutable int selectCalls = 0;
+    mutable int getsockoptCalls = 0;
+    mutable int configureCalls = 0;
+    mutable int closeCalls = 0;
+    mutable int lastClosedFd = -1;
+
+    int createSocket() const {
+        return fdToReturn;
+    }
+
+    bool setNonBlocking(int /*fd*/, bool /*nonBlocking*/) const {
+        return setNonBlockOk;
+    }
+
+    int connectIpv4(int /*fd*/,
+                    uint32_t /*targetIpHostOrder*/,
+                    uint16_t /*port*/,
+                    int* outErrno) const {
+        *outErrno = (connectRet < 0) ? connectErrno : 0;
+        return connectRet;
+    }
+
+    int selectWritable(int /*fd*/, uint16_t timeoutMs) const {
+        ++selectCalls;
+        lastSelectTimeoutMs = timeoutMs;
+        return selectRet;
+    }
+
+    int getSocketError(int /*fd*/, int* outSoErr) const {
+        ++getsockoptCalls;
+        if (getsockoptRet >= 0) {
+            *outSoErr = soError;
+        }
+        return getsockoptRet;
+    }
+
+    bool configureConnectedSocket(int /*fd*/, uint16_t /*timeoutMs*/) const {
+        ++configureCalls;
+        return configureOk;
+    }
+
+    void closeSocket(int fd) const {
+        ++closeCalls;
+        lastClosedFd = fd;
+    }
+};
+
+}  // namespace
+
+void test_nonblocking_connect_slow_econnrefused_triggers_http_probe(void) {
+    // 1. Slow ECONNREFUSED after 105 ms (SolisEco ESP32 Wi-Fi DTIM wake-up):
+    //    elapsed (105 ms) > connectTimeoutMs / 2 for BOTH 150 ms and 200 ms.
+    const uint16_t timeouts[2] = {150u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS};
+    for (size_t i = 0u; i < 2u; ++i) {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = EINPROGRESS;
+        ops.selectRet = 1;
+        ops.simulatedElapsedMs = 105u;
+        ops.getsockoptRet = 0;
+        ops.soError = ECONNREFUSED;
+
+        TEST_ASSERT_TRUE(ops.simulatedElapsedMs > (timeouts[i] / 2u));
+
+        int outFd = 99;
+        const LanDiscovery::TcpConnectOutcome outcome =
+            LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Du, 502u, timeouts[i], &outFd);
+        const char* err = LanDiscovery::connectOutcomeToError(outcome);
+
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Refused),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_STRING("tcp_refused", err);
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(1, ops.selectCalls);
+        TEST_ASSERT_EQUAL_UINT16(timeouts[i], ops.lastSelectTimeoutMs);
+        TEST_ASSERT_EQUAL_INT(1, ops.getsockoptCalls);
+        TEST_ASSERT_EQUAL_INT(0, ops.configureCalls);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+        TEST_ASSERT_EQUAL_INT(7, ops.lastClosedFd);
+
+        // Must trigger Tier 3b HTTP probe in scope="all" (unless already mDNS)
+        TEST_ASSERT_TRUE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, false, nullptr, err));
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::Modbus, false, false, nullptr, err));
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, true, false, nullptr, err));
+    }
+
+    // 2. Immediate ECONNREFUSED from connect() (without EINPROGRESS)
+    {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = ECONNREFUSED;
+        int outFd = 99;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D141Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Refused),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_STRING("tcp_refused", LanDiscovery::connectOutcomeToError(outcome));
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(0, ops.selectCalls);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+    }
+
+    // 3. Connected socket (async EINPROGRESS + select>0 + SO_ERROR==0) keeps fd open
+    {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = EINPROGRESS;
+        ops.selectRet = 1;
+        ops.getsockoptRet = 0;
+        ops.soError = 0;
+        int outFd = -1;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D1424u, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Connected),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_STRING("", LanDiscovery::connectOutcomeToError(outcome));
+        TEST_ASSERT_EQUAL_INT(7, outFd);
+        TEST_ASSERT_EQUAL_INT(1, ops.configureCalls);
+        TEST_ASSERT_EQUAL_INT(0, ops.closeCalls);
+    }
+
+    // 4. Connected socket (immediate connectRet==0) and open-Modbus HTTP policy
+    {
+        FakeSocketOps ops;
+        ops.connectRet = 0;
+        int outFd = -1;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D1424u, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Connected),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_INT(7, outFd);
+        TEST_ASSERT_EQUAL_INT(0, ops.selectCalls);
+        TEST_ASSERT_EQUAL_INT(1, ops.configureCalls);
+        TEST_ASSERT_EQUAL_INT(0, ops.closeCalls);
+
+        // Open non-SMA Modbus (e.g. Fronius SunSpec) probes HTTP; SMA skips HTTP
+        TEST_ASSERT_TRUE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, true, "sunspec", ""));
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, true, "sma", ""));
+    }
+}
+
+void test_nonblocking_connect_timeout_and_unreachable_skip_http_probe(void) {
+    // 1. select() == 0 (timeout) -> tcp_timeout, socket closed, skips HTTP probe
+    {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = EINPROGRESS;
+        ops.selectRet = 0;
+        int outFd = 99;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        const char* err = LanDiscovery::connectOutcomeToError(outcome);
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_STRING("tcp_timeout", err);
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(0, ops.getsockoptCalls);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, false, nullptr, err));
+    }
+
+    // 2. Async SO_ERROR == ETIMEDOUT / EHOSTUNREACH / ENETUNREACH -> tcp_timeout, skips HTTP
+    const int asyncTimeouts[3] = {ETIMEDOUT, EHOSTUNREACH, ENETUNREACH};
+    for (size_t i = 0u; i < 3u; ++i) {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = EINPROGRESS;
+        ops.selectRet = 1;
+        ops.getsockoptRet = 0;
+        ops.soError = asyncTimeouts[i];
+        int outFd = 99;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        const char* err = LanDiscovery::connectOutcomeToError(outcome);
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(outcome));
+        TEST_ASSERT_EQUAL_STRING("tcp_timeout", err);
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, false, nullptr, err));
+    }
+
+    // 3. Immediate EHOSTUNREACH / ENETUNREACH from connect() -> tcp_timeout, skips HTTP
+    const int immErrs[2] = {EHOSTUNREACH, ENETUNREACH};
+    for (size_t i = 0u; i < 2u; ++i) {
+        FakeSocketOps ops;
+        ops.connectRet = -1;
+        ops.connectErrno = immErrs[i];
+        int outFd = 99;
+        const auto outcome = LanDiscovery::connectNonBlockingSocket(
+            ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd);
+        const char* err = LanDiscovery::connectOutcomeToError(outcome);
+        TEST_ASSERT_EQUAL_STRING("tcp_timeout", err);
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(0, ops.selectCalls);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+        TEST_ASSERT_FALSE(LanDiscovery::shouldProbeHttpAfterModbus(
+            LanDiscovery::ScanScope::All, false, false, nullptr, err));
+    }
+
+    // 4. Socket / select / getsockopt / configure failures never leak fd
+    {
+        FakeSocketOps ops;
+        ops.fdToReturn = -1;
+        int outFd = 99;
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd)));
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(0, ops.closeCalls);
+    }
+    {
+        FakeSocketOps ops;
+        ops.setNonBlockOk = false;
+        int outFd = 99;
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd)));
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+    }
+    {
+        FakeSocketOps ops;
+        ops.selectRet = -1;
+        int outFd = 99;
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd)));
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+    }
+    {
+        FakeSocketOps ops;
+        ops.getsockoptRet = -1;
+        int outFd = 99;
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd)));
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+    }
+    {
+        FakeSocketOps ops;
+        ops.soError = 0;
+        ops.configureOk = false;
+        int outFd = 99;
+        TEST_ASSERT_EQUAL_UINT8(
+            static_cast<uint8_t>(LanDiscovery::TcpConnectOutcome::Timeout),
+            static_cast<uint8_t>(LanDiscovery::connectNonBlockingSocket(
+                ops, 0x0A0D146Eu, 502u, LanDiscovery::TIER2_CONNECT_TIMEOUT_MS, &outFd)));
+        TEST_ASSERT_EQUAL_INT(-1, outFd);
+        TEST_ASSERT_EQUAL_INT(1, ops.closeCalls);
+    }
+
+    // 5. Deep scan timeout budget: enough headroom for ~104 ms Wi-Fi DTIM wake-up
+    //    AND full /24 worst-case (Tier 1 1.5s + Tier 3a 0.9s + 253 * (timeout + 2ms)) < 60s
+    TEST_ASSERT_TRUE(LanDiscovery::TIER2_CONNECT_TIMEOUT_MS >= 200u);
+    TEST_ASSERT_TRUE(LanDiscovery::TIER3_DEEP_CONNECT_TIMEOUT_MS >= 200u);
+    const uint32_t worstCase24Ms =
+        1500u + 900u + 253u * (static_cast<uint32_t>(LanDiscovery::TIER2_CONNECT_TIMEOUT_MS) + 2u);
+    TEST_ASSERT_TRUE(worstCase24Ms < LanDiscovery::DEEP_SCAN_MAX_DURATION_MS);
 }
