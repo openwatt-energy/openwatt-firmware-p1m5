@@ -7,29 +7,11 @@
 #include <stdint.h>
 
 #include "lan_config.h"
+#include "lan_discovery_policy.h"
 #include "lan_http_codec.h"
 #include "lan_modbus_codec.h"
 
 namespace LanDiscovery {
-
-static constexpr uint16_t POLL_CONNECT_TIMEOUT_MS = 1500u;
-static constexpr uint16_t POLL_READ_TIMEOUT_MS = 1500u;
-static constexpr uint16_t TIER1_CONNECT_TIMEOUT_MS = 1000u;
-static constexpr uint16_t TIER1_READ_TIMEOUT_MS = 1000u;
-static constexpr uint16_t TIER2_CONNECT_TIMEOUT_MS = 150u;
-static constexpr uint16_t TIER2_READ_TIMEOUT_MS = 1000u;
-static constexpr uint16_t TIER3_FAST_CONNECT_TIMEOUT_MS = 500u;
-static constexpr uint16_t TIER3_FAST_READ_TIMEOUT_MS = 1200u;
-static constexpr uint16_t TIER3_DEEP_CONNECT_TIMEOUT_MS = 150u;
-static constexpr uint16_t TIER3_DEEP_ALIVE_CONNECT_MS = 300u;
-static constexpr uint16_t TIER3_DEEP_READ_TIMEOUT_MS = 1200u;
-static constexpr uint32_t DEEP_SCAN_MAX_DURATION_MS = 60000u;
-
-enum class ScanScope : uint8_t {
-    All = 0,
-    Modbus = 1,
-    Http = 2,
-};
 
 ScanScope parseScanScope(const char* s);
 

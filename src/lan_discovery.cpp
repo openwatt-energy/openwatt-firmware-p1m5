@@ -2,11 +2,19 @@
 
 #include <Arduino.h>
 #include <WiFiUdp.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <lwip/sockets.h>
 #include <mdns.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+
+#undef connect
+#undef read
+#undef write
 
 #include "debug_logger.h"
 #include "lan_security.h"
@@ -15,6 +23,67 @@
 namespace LanDiscovery {
 
 namespace {
+
+struct LwipSocketOps {
+    int createSocket() const {
+        return ::socket(AF_INET, SOCK_STREAM, 0);
+    }
+
+    bool setNonBlocking(int fd, bool nonBlocking) const {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0) {
+            return false;
+        }
+        const int next = nonBlocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+        return ::fcntl(fd, F_SETFL, next) >= 0;
+    }
+
+    int connectIpv4(int fd, uint32_t targetIpHostOrder, uint16_t port, int* outErrno) const {
+        struct sockaddr_in serverAddr;
+        memset(&serverAddr, 0, sizeof(serverAddr));
+        serverAddr.sin_family = AF_INET;
+        serverAddr.sin_addr.s_addr = htonl(targetIpHostOrder);
+        serverAddr.sin_port = htons(port);
+
+        errno = 0;
+        const int res = lwip_connect(
+            fd, reinterpret_cast<struct sockaddr*>(&serverAddr), sizeof(serverAddr));
+        *outErrno = (res < 0) ? errno : 0;
+        return res;
+    }
+
+    int selectWritable(int fd, uint16_t timeoutMs) const {
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            return -1;
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+
+        struct timeval tv;
+        tv.tv_sec = static_cast<long>(timeoutMs / 1000u);
+        tv.tv_usec = static_cast<long>((timeoutMs % 1000u) * 1000u);
+        return ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
+    }
+
+    int getSocketError(int fd, int* outSoErr) const {
+        int sockErr = 0;
+        socklen_t len = static_cast<socklen_t>(sizeof(sockErr));
+        const int res = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &len);
+        if (res >= 0) {
+            *outSoErr = sockErr;
+        }
+        return res;
+    }
+
+    bool configureConnectedSocket(int fd, uint16_t /*timeoutMs*/) const {
+        return setNonBlocking(fd, false);
+    }
+
+    void closeSocket(int fd) const {
+        ::close(fd);
+    }
+};
 
 bool readUntilMatch(WiFiClient& client,
                     char* buf,
@@ -201,16 +270,19 @@ bool connectTarget(WiFiClient& client,
         return false;
     }
 
-    const uint32_t startMs = millis();
-    if (!client.connect(hostOrderToIp(targetIp), port, connectTimeoutMs)) {
-        const uint32_t elapsed = millis() - startMs;
-        client.stop();
+    client.stop();
+    int sockfd = -1;
+    const LwipSocketOps ops;
+    const TcpConnectOutcome outcome =
+        connectNonBlockingSocket(ops, targetIp, port, connectTimeoutMs, &sockfd);
+    if (outcome != TcpConnectOutcome::Connected || sockfd < 0) {
         if (outErr) {
-            *outErr = (elapsed < (connectTimeoutMs / 2u)) ? "tcp_refused" : "tcp_timeout";
+            *outErr = connectOutcomeToError(outcome);
         }
         return false;
     }
 
+    client = WiFiClient(sockfd);
     if (outErr) {
         *outErr = "";
     }
@@ -326,8 +398,13 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
     }
 
     const uint32_t startMs = millis();
+    const auto readErr = [startMs, readTimeoutMs]() {
+        return ((millis() - startMs) >= readTimeoutMs)
+                   ? LanHttpCodec::Status::Timeout
+                   : LanHttpCodec::Status::HttpError;
+    };
+
     if (client.write(reinterpret_cast<const uint8_t*>(reqBuf), reqLen) != reqLen) {
-        client.stop();
         return LanHttpCodec::Status::TcpError;
     }
 
@@ -341,17 +418,13 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
                         startMs,
                         readTimeoutMs,
                         &hdrLen)) {
-        client.stop();
-        return ((millis() - startMs) >= readTimeoutMs)
-                   ? LanHttpCodec::Status::Timeout
-                   : LanHttpCodec::Status::HttpError;
+        return readErr();
     }
     hdrBuf[hdrLen] = '\0';
 
     const LanHttpCodec::ParsedHeaders hdr =
         LanHttpCodec::parseResponseHeaders(hdrBuf, hdrLen);
     if (hdr.status != LanHttpCodec::Status::Ok) {
-        client.stop();
         return hdr.status;
     }
 
@@ -370,17 +443,13 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
                                 startMs,
                                 readTimeoutMs,
                                 &lineLen)) {
-                client.stop();
-                return ((millis() - startMs) >= readTimeoutMs)
-                           ? LanHttpCodec::Status::Timeout
-                           : LanHttpCodec::Status::HttpError;
+                return readErr();
             }
             lineLen -= 2u;
             size_t chunkSize = 0u;
             LanHttpCodec::Status cs =
                 LanHttpCodec::parseChunkSizeLine(sizeLine, lineLen, &chunkSize);
             if (cs != LanHttpCodec::Status::Ok) {
-                client.stop();
                 return cs;
             }
             if (chunkSize == 0u) {
@@ -388,7 +457,6 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
                 break;
             }
             if (bodyLen + chunkSize > LanHttpCodec::MAX_HTTP_BODY_BYTES) {
-                client.stop();
                 return LanHttpCodec::Status::TooLarge;
             }
             if (!readExact(client,
@@ -396,21 +464,16 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
                            chunkSize,
                            startMs,
                            readTimeoutMs)) {
-                client.stop();
-                return ((millis() - startMs) >= readTimeoutMs)
-                           ? LanHttpCodec::Status::Timeout
-                           : LanHttpCodec::Status::HttpError;
+                return readErr();
             }
             bodyLen += chunkSize;
             uint8_t crlf[2] = {0u, 0u};
             if (!readExact(client, crlf, 2u, startMs, readTimeoutMs) ||
                 crlf[0] != '\r' || crlf[1] != '\n') {
-                client.stop();
                 return LanHttpCodec::Status::HttpError;
             }
         }
         if (!done) {
-            client.stop();
             return LanHttpCodec::Status::HttpError;
         }
     } else if (hdr.hasContentLength) {
@@ -420,22 +483,17 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
                        hdr.contentLength,
                        startMs,
                        readTimeoutMs)) {
-            client.stop();
-            return ((millis() - startMs) >= readTimeoutMs)
-                       ? LanHttpCodec::Status::Timeout
-                       : LanHttpCodec::Status::HttpError;
+            return readErr();
         }
         bodyLen = hdr.contentLength;
     } else {
         for (;;) {
             if ((millis() - startMs) >= readTimeoutMs) {
-                client.stop();
                 return LanHttpCodec::Status::Timeout;
             }
             int avail = client.available();
             if (avail > 0) {
                 if (bodyLen >= LanHttpCodec::MAX_HTTP_BODY_BYTES) {
-                    client.stop();
                     return LanHttpCodec::Status::TooLarge;
                 }
                 const size_t space = LanHttpCodec::MAX_HTTP_BODY_BYTES - bodyLen;
@@ -453,7 +511,6 @@ LanHttpCodec::Status httpGetJson(uint32_t targetIp,
     }
 
     bodyBuf[bodyLen] = '\0';
-    client.stop();
     if (outBodyLen) {
         *outBodyLen = bodyLen;
     }
@@ -573,7 +630,7 @@ bool probeModbusDevice(uint32_t targetIp,
             *outConnErr = err ? err : "tcp_timeout";
         }
         if (fromSpeedwire) {
-            snprintf(out->proto, sizeof(out->proto), "%s", "sma");
+            strlcpy(out->proto, "sma", sizeof(out->proto));
             out->unit_id = LanSpeedwireCodec::SMA_UNIT_ID;
             out->modbus = false;
             return true;
@@ -656,17 +713,17 @@ bool probeModbusDevice(uint32_t targetIp,
 
     out->modbus = true;
     if (isSma || fromSpeedwire) {
-        snprintf(out->proto, sizeof(out->proto), "%s", "sma");
+        strlcpy(out->proto, "sma", sizeof(out->proto));
         out->unit_id = LanSpeedwireCodec::SMA_UNIT_ID;
         out->has_sunspec = true;
         out->sunspec = isSunSpec;
     } else if (isSunSpec) {
-        snprintf(out->proto, sizeof(out->proto), "%s", "sunspec");
+        strlcpy(out->proto, "sunspec", sizeof(out->proto));
         out->unit_id = LanSpeedwireCodec::SUNSPEC_UNIT_ID;
         out->has_sunspec = true;
         out->sunspec = true;
     } else {
-        snprintf(out->proto, sizeof(out->proto), "%s", "modbus_tcp");
+        strlcpy(out->proto, "modbus_tcp", sizeof(out->proto));
         out->unit_id = 0u;
         out->has_sunspec = false;
     }
@@ -729,28 +786,28 @@ bool probeHttpDevice(uint32_t targetIp,
         if (idx == 0u) {
             LanHttpCodec::TeslaVersionInfo twc;
             if (LanHttpCodec::parseTeslaVersionJson(bodyBuf, bodyLen, &twc)) {
-                snprintf(out->proto, sizeof(out->proto), "%s", "tesla_wc3");
-                snprintf(out->serial, sizeof(out->serial), "%s", twc.serial);
-                snprintf(out->part_number, sizeof(out->part_number), "%s", twc.part_number);
-                snprintf(out->fw_version, sizeof(out->fw_version), "%s", twc.fw_version);
+                strlcpy(out->proto, "tesla_wc3", sizeof(out->proto));
+                strlcpy(out->serial, twc.serial, sizeof(out->serial));
+                strlcpy(out->part_number, twc.part_number, sizeof(out->part_number));
+                strlcpy(out->fw_version, twc.fw_version, sizeof(out->fw_version));
                 return true;
             }
         } else if (idx == 1u) {
             LanHttpCodec::SolisEcoReadingsInfo sol;
             if (LanHttpCodec::parseSolisEcoReadingsJson(bodyBuf, bodyLen, &sol)) {
-                snprintf(out->proto, sizeof(out->proto), "%s", "soliseco");
-                snprintf(out->model_name, sizeof(out->model_name), "%s", sol.model_name);
-                snprintf(out->serial, sizeof(out->serial), "%s", sol.serial);
-                snprintf(out->fw_version, sizeof(out->fw_version), "%s", sol.fw_version);
+                strlcpy(out->proto, "soliseco", sizeof(out->proto));
+                strlcpy(out->model_name, sol.model_name, sizeof(out->model_name));
+                strlcpy(out->serial, sol.serial, sizeof(out->serial));
+                strlcpy(out->fw_version, sol.fw_version, sizeof(out->fw_version));
                 return true;
             }
         } else {
             LanHttpCodec::FroniusVersionInfo fr;
             if (LanHttpCodec::parseFroniusVersionJson(bodyBuf, bodyLen, &fr)) {
-                snprintf(out->proto, sizeof(out->proto), "%s", "fronius");
+                strlcpy(out->proto, "fronius", sizeof(out->proto));
                 out->has_api_version = true;
                 out->api_version = fr.api_version;
-                snprintf(out->fw_version, sizeof(out->fw_version), "%s", fr.fw_version);
+                strlcpy(out->fw_version, fr.fw_version, sizeof(out->fw_version));
                 return true;
             }
         }
@@ -960,31 +1017,16 @@ uint8_t runScan(bool deep,
                             break;
                         }
                         outDevices[foundCount++] = modDev;
+                    }
 
-                        // Non-SMA Modbus host (e.g. Fronius with SunSpec :502 + Solar API :80)
-                        if (scope == ScanScope::All &&
-                            !alreadyMdns &&
-                            strcmp(modDev.proto, "sma") != 0 &&
-                            foundCount < maxDevices) {
-                            LanConfig::DiscoveredDevice httpDev;
-                            if (probeHttpDevice(cand,
-                                                localIp,
-                                                subnetMask,
-                                                TIER3_DEEP_ALIVE_CONNECT_MS,
-                                                TIER3_DEEP_READ_TIMEOUT_MS,
-                                                hdrBuf,
-                                                hdrCap,
-                                                bodyBuf,
-                                                bodyCap,
-                                                &httpDev)) {
-                                outDevices[foundCount++] = httpDev;
-                            }
-                        }
-                    } else if (scope == ScanScope::All &&
-                               !alreadyMdns &&
-                               connErr &&
-                               strcmp(connErr, "tcp_refused") == 0) {
-                        // Alive LAN host with port 502 closed -> probe port 80
+                    // Tier 3b: alive host with port 502 refused (e.g. Tesla WC3,
+                    // SolisEco) or non-SMA Modbus host (e.g. Fronius) -> probe :80
+                    if (shouldProbeHttpAfterModbus(scope,
+                                                   alreadyMdns,
+                                                   modOk,
+                                                   modOk ? modDev.proto : nullptr,
+                                                   connErr) &&
+                        (foundCount < maxDevices || !modOk)) {
                         LanConfig::DiscoveredDevice httpDev;
                         if (probeHttpDevice(cand,
                                             localIp,
