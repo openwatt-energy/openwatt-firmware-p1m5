@@ -963,7 +963,12 @@ void loop() {
 
   // Maintain MQTT connection (if enabled)
   #if ENABLE_MQTT
-  MQTTClient::reconnect();
+  const auto wifiSetup = WiFiManager::setupStatus();
+  const bool switchingWiFi = wifiSetup.pending() ||
+    (wifiSetup.state == WiFiSetupState::Success && (WiFi.getMode() & WIFI_AP));
+  if (WiFiManager::isConnected() && !switchingWiFi) {
+    MQTTClient::reconnect();
+  }
   MQTTClient::loop();
   #if ENABLE_LAN_GATEWAY
   LanGateway::loop();
