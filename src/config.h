@@ -20,6 +20,10 @@
   #include "customer_config.h"
 #endif
 
+#ifndef ENABLE_MARSTEK_CT003
+#define ENABLE_MARSTEK_CT003 0  // Optional CT003 UDP meter emulation
+#endif
+
 // Firmware version (bump on release: minor = features, patch = fixes)
 #define FIRMWARE_VERSION_BASE "v1.1.0-rc3"
 
@@ -78,6 +82,7 @@
 #define NVS_KEY_MQTT_INTERVAL "mqtt_interval"
 #define NVS_KEY_REBOOT_COUNT "reboot_count"
 #define NVS_KEY_CREOS_KEY "creos_key"
+#define NVS_KEY_CT003_ENABLED "ct003_enabled"
 #define NVS_KEY_LAN_CONFIG "lan_cfg"
 #define NVS_KEY_LAN_SLOT_PREFIX "lan_d"
 

@@ -58,6 +58,20 @@ including supported Marstek configurations that accept a HomeWizard P1 meter,
 to discover and read the dongle. The existing hostname and other mDNS services
 are unchanged.
 
+## Optional Marstek CT003 UDP meter
+
+The Soliseco build can emulate a Marstek CT003 meter over UDP port 12345. It is
+**disabled by default** and can be enabled from the dongle settings page (or
+`PATCH /api/ct003?enabled=1`; disable with `enabled=0`). The setting is stored
+in NVS. `GET /api/ct003` reports support, enabled/listening state, meter
+identity and active battery count.
+
+This implementation uses no Bluetooth/NimBLE stack and keeps the standard
+partition table. Grid values come from the merged P1 snapshot and replies stop
+when the P1 grid is stale. Because no Bluetooth provisioning is advertised,
+verify that the target Marstek app/firmware supports CT003 onboarding without
+Bluetooth before relying on it for a new installation.
+
 ## User Documentation
 
 See **[docs/](docs/)** for user-facing guides:
