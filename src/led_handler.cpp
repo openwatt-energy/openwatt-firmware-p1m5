@@ -1,7 +1,8 @@
 #include "led_handler.h"
 
-// M5Stack Atom has RGB LED on GPIO 27
-#define LED_PIN 27
+#include <driver/rmt.h>
+
+// M5Stack Atom has one SK6812 RGB LED on GPIO 27.
 #define NUM_LEDS 1
 
 // Static members
@@ -11,10 +12,28 @@ unsigned long LEDHandler::lastUpdate = 0;
 int LEDHandler::blinkPhase = 0;
 bool LEDHandler::blinkState = false;
 
+namespace {
+constexpr rmt_channel_t LED_RMT_CHANNEL = RMT_CHANNEL_0;
+bool rmtReady = false;
+
+void initLedDriver() {
+  if (rmtReady) return;
+  rmt_config_t config = RMT_DEFAULT_CONFIG_TX(GPIO_NUM_27, LED_RMT_CHANNEL);
+  config.clk_div = 2;  // 40 MHz / 25 ns per RMT tick on ESP32.
+  if (rmt_config(&config) == ESP_OK &&
+      rmt_driver_install(LED_RMT_CHANNEL, 0, 0) == ESP_OK) {
+    rmtReady = true;
+  }
+}
+
+// Match FastLED.setBrightness(128) (50% brightness).
+uint8_t scaleBrightness(uint8_t value) {
+  return static_cast<uint8_t>((static_cast<uint16_t>(value) * 129) >> 8);
+}
+}  // namespace
+
 void LEDHandler::begin() {
-  // Initialize FastLED
-  FastLED.addLeds<SK6812, LED_PIN, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(128);  // 50% brightness
+  initLedDriver();
 
   // Start with booting state (red)
   setBooting();
@@ -29,7 +48,7 @@ void LEDHandler::loop() {
     lastUpdate = now;
   }
 
-  FastLED.show();
+  show();
 }
 
 void LEDHandler::setBooting() {
@@ -78,9 +97,35 @@ void LEDHandler::setWiFiStatus(bool connected, bool meterConnected, bool cloudCo
   }
 }
 
+void LEDHandler::show() {
+  if (!rmtReady) return;
+
+  // SK6812/WS2812 wire order is GRB, most significant bit first.
+  const uint8_t values[] = {
+    scaleBrightness(leds[0].g),
+    scaleBrightness(leds[0].r),
+    scaleBrightness(leds[0].b),
+  };
+  rmt_item32_t items[24];
+  size_t index = 0;
+  for (const uint8_t value : values) {
+    for (int bit = 7; bit >= 0; --bit) {
+      const bool one = (value & (1u << bit)) != 0;
+      items[index].duration0 = one ? 24 : 12;  // T1H 0.6 us / T0H 0.3 us
+      items[index].level0 = 1;
+      items[index].duration1 = one ? 24 : 36;  // T1L 0.6 us / T0L 0.9 us
+      items[index].level1 = 0;
+      ++index;
+    }
+  }
+
+  rmt_write_items(LED_RMT_CHANNEL, items, 24, true);
+  delayMicroseconds(80);  // Reset/latch interval (> 50 us).
+}
+
 void LEDHandler::setColor(CRGB color) {
   leds[0] = color;
-  FastLED.show();
+  show();
 }
 
 void LEDHandler::setStatus(LEDStatus status) {
