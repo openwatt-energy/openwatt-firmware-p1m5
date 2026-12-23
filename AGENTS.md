@@ -41,6 +41,17 @@ Each customer has a JSON file in `src/customers/`:
 
 The `ota.firmware_url` field defaults to `https://api.openwatt.eu/api/p1m5/firmware` if omitted.
 
+An optional `mdns` object advertises an additional DNS-SD service on port 80:
+
+```json
+"mdns": { "service": "solisecoreader", "instance": "SolisecoReader" }
+```
+
+It is currently present only in `soliseco.json`. The generator emits
+`MDNS_SERVICE_NAME` and `MDNS_INSTANCE_NAME` only when both fields are set;
+other builds compile without the extra service. This does not replace the
+existing device hostname or other mDNS services.
+
 ## Coding Conventions
 
 - Indentation: 4 spaces

@@ -7,6 +7,10 @@
 #include "generated/templates.h"
 #include <nvs.h>
 
+#if defined(MDNS_SERVICE_NAME) && defined(MDNS_INSTANCE_NAME)
+#include <ESPmDNS.h>
+#endif
+
 #if ENABLE_MQTT
 #include "mqtt_client.h"
 #endif
@@ -58,6 +62,22 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   WebAPI::prefs = &prefs;
   WebAPI::deviceId = devId;
   WebAPI::serialNumber = serial;
+
+#if defined(MDNS_SERVICE_NAME) && defined(MDNS_INSTANCE_NAME)
+  // Add a DNS-SD service without changing the existing hostname or services.
+  // The instance name is for discovery/display, not a second .local hostname.
+  if (MDNS.addService(MDNS_SERVICE_NAME, "tcp", 80)) {
+    const String serviceType = String("_") + MDNS_SERVICE_NAME;
+    if (mdns_service_instance_name_set(serviceType.c_str(), "_tcp", MDNS_INSTANCE_NAME) != ESP_OK) {
+      SerialConsole::println("[mDNS] Could not set the discovery instance name");
+    }
+    MDNS.addServiceTxt(MDNS_SERVICE_NAME, "tcp", "serial", serial.c_str());
+    SerialConsole::println("[mDNS] Advertising " + String(MDNS_INSTANCE_NAME) +
+                           " as _" + String(MDNS_SERVICE_NAME) + "._tcp on port 80");
+  } else {
+    SerialConsole::println("[mDNS] Could not register the discovery service");
+  }
+#endif
 
   // GET /api/config
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){
