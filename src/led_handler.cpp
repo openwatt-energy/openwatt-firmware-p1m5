@@ -2,7 +2,9 @@
 
 #include <driver/rmt.h>
 
-// M5Stack Atom has one SK6812 RGB LED on GPIO 27.
+#include "board.h"
+
+// One SK6812 RGB LED on boards that have it. Status is tracked either way.
 #define NUM_LEDS 1
 
 // Static members
@@ -17,13 +19,15 @@ constexpr rmt_channel_t LED_RMT_CHANNEL = RMT_CHANNEL_0;
 bool rmtReady = false;
 
 void initLedDriver() {
+#if BOARD_HAS_LED
   if (rmtReady) return;
-  rmt_config_t config = RMT_DEFAULT_CONFIG_TX(GPIO_NUM_27, LED_RMT_CHANNEL);
+  rmt_config_t config = RMT_DEFAULT_CONFIG_TX(static_cast<gpio_num_t>(LED_PIN), LED_RMT_CHANNEL);
   config.clk_div = 2;  // 40 MHz / 25 ns per RMT tick on ESP32.
   if (rmt_config(&config) == ESP_OK &&
       rmt_driver_install(LED_RMT_CHANNEL, 0, 0) == ESP_OK) {
     rmtReady = true;
   }
+#endif
 }
 
 // Match FastLED.setBrightness(128) (50% brightness).

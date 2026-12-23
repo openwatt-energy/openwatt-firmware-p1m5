@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 
+#include "net_link.h"
 #include "serial_console.h"
 
 namespace MarstekCT003 {
@@ -125,9 +126,10 @@ void networkTask(void*) {
     }
 
     Network network;
-    if (WiFi.status() == WL_CONNECTED) {
-      network.ip = WiFi.localIP();
-      network.rssi = WiFi.RSSI();
+    if (NetLink::isUp()) {
+      network.ip = NetLink::localIP();
+      // Wired links have no RSSI; report a strong signal to the batteries.
+      network.rssi = NetLink::ethernetUp() ? -40 : WiFi.RSSI();
     }
     loop(network, millis());
     vTaskDelay(pdMS_TO_TICKS(40));

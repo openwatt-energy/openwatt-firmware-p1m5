@@ -7,6 +7,10 @@ class OTAUpdate {
 public:
   static void begin(const String& deviceSerial, const String& currentVersion);
   static void loop();
+  /** Queue work for loop(). Web handlers must use these: a transfer inside the
+      async_tcp task starves its watchdog and reboots the device. */
+  static void requestCheck();
+  static void requestPull(const String& url);
   static bool checkUpdate();  // Manual check (can be called from API)
   
 private:

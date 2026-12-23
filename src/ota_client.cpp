@@ -4,6 +4,8 @@
 #include <HTTPClient.h>
 #include <Update.h>
 #include <WiFi.h>
+#include "net_link.h"
+#include "ota_image.h"
 
 #ifndef OTA_FIRMWARE_URL
 #define OTA_FIRMWARE_URL "https://api.openwatt.eu/api/p1m5/firmware"
@@ -30,7 +32,7 @@ String OTAClient::getMacAddressString() {
 void OTAClient::setUpdateHeaders(HTTPClient& client, const String& deviceSerial, const String& currentVersion, const String& macAddress) {
   client.addHeader("User-Agent", "Xenn-Update");
   client.addHeader("Cache-Control", "no-cache");
-  client.addHeader("xenn-target", "esp32");
+  client.addHeader("xenn-target", CONFIG_IDF_TARGET);
   client.addHeader("xenn-version", currentVersion);
   client.addHeader("xenn-serial", deviceSerial);
   client.addHeader("xenn-mac", macAddress);
@@ -40,8 +42,8 @@ OTAInfo OTAClient::checkForUpdate(const String& deviceSerial, const String& curr
   OTAInfo info;
   info.updateAvailable = false;
 
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG_WARN(MODULE_OTA, "WiFi not connected, cannot check for updates");
+  if (!NetLink::isUp()) {
+    LOG_WARN(MODULE_OTA, "Network not connected, cannot check for updates");
     return info;
   }
 
@@ -83,8 +85,8 @@ OTAInfo OTAClient::checkForUpdate(const String& deviceSerial, const String& curr
 }
 
 bool OTAClient::downloadAndApply(const String& deviceSerial, const String& currentVersion, const String& macAddress) {
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG_ERROR(MODULE_OTA, "WiFi not connected, cannot download update");
+  if (!NetLink::isUp()) {
+    LOG_ERROR(MODULE_OTA, "Network not connected, cannot download update");
     return false;
   }
 
@@ -152,6 +154,13 @@ bool OTAClient::downloadAndApply(const String& deviceSerial, const String& curre
     size_t available = stream->available();
     if (available) {
       int c = stream->readBytes(buffer, min(available, sizeof(buffer)));
+      if (written == 0 && c >= (int)OtaImage::HEADER_BYTES &&
+          !OtaImage::matchesChip(buffer, c, CONFIG_IDF_FIRMWARE_CHIP_ID)) {
+        LOG_ERROR(MODULE_OTA, "Firmware image is not for this chip (" CONFIG_IDF_TARGET ")");
+        Update.abort();
+        http.end();
+        return false;
+      }
       Update.write(buffer, c);
       written += c;
 
@@ -199,8 +208,8 @@ bool OTAClient::downloadAndApply(const String& deviceSerial, const String& curre
 }
 
 bool OTAClient::downloadAndApplyFromURL(const String& url) {
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG_ERROR(MODULE_OTA, "WiFi not connected, cannot download update");
+  if (!NetLink::isUp()) {
+    LOG_ERROR(MODULE_OTA, "Network not connected, cannot download update");
     return false;
   }
   if (url.length() == 0) {
@@ -253,6 +262,13 @@ bool OTAClient::downloadAndApplyFromURL(const String& url) {
     size_t available = stream->available();
     if (available) {
       int c = stream->readBytes(buffer, min(available, sizeof(buffer)));
+      if (written == 0 && c >= (int)OtaImage::HEADER_BYTES &&
+          !OtaImage::matchesChip(buffer, c, CONFIG_IDF_FIRMWARE_CHIP_ID)) {
+        LOG_ERROR(MODULE_OTA, "Firmware image is not for this chip (" CONFIG_IDF_TARGET ")");
+        Update.abort();
+        http.end();
+        return false;
+      }
       Update.write(buffer, c);
       written += c;
       if (contentLength > 0) {

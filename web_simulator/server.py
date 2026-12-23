@@ -44,6 +44,8 @@ THEME_CSS = (
 
 STATUS_DATA = {
     "wifi_connected": True,
+    "ethernet_connected": False,
+    "network": "wifi",
     "meter_connected": True,
     "cloud_connected": True,
     "ap_mode": False,

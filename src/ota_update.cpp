@@ -7,6 +7,8 @@
 #include "lan_gateway.h"
 #endif
 #include <WiFi.h>
+#include <atomic>
+#include "net_link.h"
 #include <ESPAsyncWebServer.h>
 
 // External WebSocket reference (defined in main.cpp)
@@ -32,8 +34,8 @@ void OTAUpdate::begin(const String& deviceSerial, const String& currentVersion) 
 }
 
 bool OTAUpdate::checkUpdate() {
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG_DEBUG(MODULE_OTA, "WiFi not connected, skipping OTA check");
+  if (!NetLink::isUp()) {
+    LOG_DEBUG(MODULE_OTA, "Network not connected, skipping OTA check");
     return false;
   }
   
@@ -86,7 +88,28 @@ bool OTAUpdate::checkUpdate() {
   return false;
 }
 
+static std::atomic<bool> checkRequested{false};
+// Ownership passes from the web handler to loop(); a newer request replaces an
+// older one that has not started yet.
+static std::atomic<String*> pullRequest{nullptr};
+
+void OTAUpdate::requestCheck() {
+  checkRequested.store(true);
+}
+
+void OTAUpdate::requestPull(const String& url) {
+  delete pullRequest.exchange(new String(url));
+}
+
 void OTAUpdate::loop() {
+  if (String* url = pullRequest.exchange(nullptr)) {
+    OTAClient::downloadAndApplyFromURL(*url);
+    delete url;
+  }
+  if (checkRequested.exchange(false)) {
+    checkUpdate();
+  }
+
   // Check for updates every hour (or on first run after 30 second delay)
   unsigned long now = millis();
   

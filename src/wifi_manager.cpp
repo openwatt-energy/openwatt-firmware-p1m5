@@ -1,6 +1,8 @@
 #include "wifi_manager.h"
 #include "serial_console.h"
 #include "config.h"
+#include "board.h"
+#include "net_link.h"
 #include <Preferences.h>
 #include <cstring>
 #include <nvs.h>
@@ -15,6 +17,7 @@
 // WiFi connection state
 static bool wifiConnected = false;
 static bool apEnabled = true;
+static bool wifiStarted = false;  // Stays false while Ethernet carries the traffic
 static int connectAttempts = 0;
 static unsigned long connectStartTime = 0;
 static unsigned long apEnabledStartTime = 0;
@@ -45,7 +48,20 @@ static void configureWiFiCountry() {
 }
 
 void WiFiManager::begin(Preferences& prefs, const String& deviceId) {
+#if BOARD_HAS_ETHERNET
+  if (NetLink::waitForEthernet(4000, 12000)) {
+    SerialConsole::println("Ethernet is up, WiFi stays off as fallback");
+    return;
+  }
+  SerialConsole::println("No Ethernet connection, falling back to WiFi");
+#endif
+  start(prefs);
+}
+
+void WiFiManager::start(Preferences& prefs) {
   SerialConsole::println("Starting WiFi...");
+  wifiStarted = true;
+  apEnabled = true;
 
   // Configure WiFi for maximum performance
   WiFi.setSleep(false);  // Disable light sleep for stable connection
@@ -258,9 +274,52 @@ String WiFiManager::getSavedSSID(Preferences& prefs) {
   return prefs.getString(PREFS_KEY_WIFI_SSID, "");
 }
 
+#if BOARD_HAS_ETHERNET
+// Turns WiFi off while Ethernet is healthy and back on when it is lost.
+// Returns true when the WiFi state machine has nothing to do.
+bool WiFiManager::superviseFallback(Preferences& prefs) {
+  constexpr unsigned long ETH_LOST_GRACE_MS = 5000;   // Ignore short link flaps
+  constexpr unsigned long WIFI_IDLE_OFF_MS = 30000;   // Also leaves time for a scan
+  static bool ethWasUp = false;
+  static unsigned long ethLostAt = 0;
+  static unsigned long wifiIdleSince = 0;
+  const unsigned long now = millis();
+
+  if (NetLink::ethernetUp()) {
+    if (!ethWasUp || WiFi.getMode() == WIFI_OFF) wifiIdleSince = now;
+    ethWasUp = true;
+    if (now - wifiIdleSince >= WIFI_IDLE_OFF_MS && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+      SerialConsole::println("Ethernet is stable, turning WiFi off");
+      WiFi.mode(WIFI_OFF);
+      wifiStarted = false;
+      wifiConnected = false;
+      apEnabled = false;
+      connectAttempts = 0;
+    }
+    return true;
+  }
+
+  if (ethWasUp) {
+    ethWasUp = false;
+    ethLostAt = now;
+  }
+  if (!wifiStarted) {
+    if (now - ethLostAt >= ETH_LOST_GRACE_MS) {
+      SerialConsole::println("Ethernet lost, starting WiFi fallback");
+      start(prefs);
+    }
+    return true;
+  }
+  return false;
+}
+#endif
+
 // Check WiFi status and handle connection state machine
 // Call this periodically from main loop
 void WiFiManager::checkStatus(Preferences& prefs) {
+#if BOARD_HAS_ETHERNET
+  if (superviseFallback(prefs)) return;
+#endif
   wl_status_t status = WiFi.status();
   unsigned long now = millis();
 

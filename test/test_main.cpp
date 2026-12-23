@@ -4,6 +4,7 @@
 #endif
 
 // LAN Gateway unit tests (pure C++, runnable on both ESP32 and native host)
+extern void test_ota_image_rejects_other_chips(void);
 extern void test_modbus_build_read_fc03_fc04(void);
 extern void test_modbus_reject_write_and_unknown_fcs(void);
 extern void test_modbus_mbap_and_pdu_parse_and_exceptions(void);
@@ -25,6 +26,7 @@ extern void test_nonblocking_connect_slow_econnrefused_triggers_http_probe(void)
 extern void test_nonblocking_connect_timeout_and_unreachable_skip_http_probe(void);
 
 static void runLanGatewayTests(void) {
+  RUN_TEST(test_ota_image_rejects_other_chips);
   RUN_TEST(test_modbus_build_read_fc03_fc04);
   RUN_TEST(test_modbus_reject_write_and_unknown_fcs);
   RUN_TEST(test_modbus_mbap_and_pdu_parse_and_exceptions);
