@@ -10,7 +10,7 @@ creos -> creos).
 import shutil
 from pathlib import Path
 
-VARIANT_BY_ENV = {"openwatt": "ow", "soliseco": "soliseco", "creos": "creos"}
+VARIANT_BY_ENV = {"openwatt": "ow", "openwatt-s3": "ow-s3", "soliseco": "soliseco", "creos": "creos"}
 
 
 def _read_define(path, name):

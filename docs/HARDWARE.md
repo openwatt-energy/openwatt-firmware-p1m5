@@ -33,6 +33,29 @@ OpenWatt cloud.
 
 P1 serial settings: **115200 baud, 8N1**.
 
+## Ethernet dongle (ESP32-S3)
+
+Newer dongles use an **ESP32-S3** (8 MB flash) with a **W5500** Ethernet
+controller (RJ45). Build with `pio run -e openwatt-s3`; pins are in `src/board.h`.
+
+| Signal | GPIO | Purpose |
+|--------|------|---------|
+| P1 RX | 4 | Receive DSMR telegram from meter (Serial1) |
+| W5500 MOSI / MISO / SCK / CS | 11 / 13 / 12 / 10 | SPI |
+| W5500 INT / RST | 14 / 15 | Interrupt and reset |
+
+The P1 request line is held on by hardware, and the firmware drives no LED on
+this board.
+
+**Network:** Ethernet has priority and WiFi stays off while it works. If Ethernet
+is lost for 5 seconds, WiFi starts with the saved credentials, or opens the setup
+access point when there are none. WiFi turns off again after Ethernet has been
+back for 30 seconds.
+
+**Flashing:** the bootloader goes at `0x0` (not `0x1000` as on the ESP32). Never
+mix binaries between boards. The device ID and MQTT login come from the base MAC,
+not from the Ethernet MAC.
+
 ## Buttons and reset
 
 The firmware does **not** use a physical button for user actions. Relevant

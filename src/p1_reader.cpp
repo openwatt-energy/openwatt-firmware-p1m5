@@ -1,4 +1,5 @@
 #include "config.h"  // ENABLE_P1_READER - must be set before p1_reader.h
+#include "board.h"
 #include "p1_reader.h"
 #include "p1_dispatch.h"
 #include "serial_console.h"
@@ -8,11 +9,8 @@
 #include <freertos/task.h>
 #include <nvs.h>
 
-// Plan-d-io P1-dongle hardware uses Serial1 on GPIO 21/22
+// P1 meter port on Serial1; pins are in board.h
 #define P1_UART_NUM      1
-#define P1_RX_PIN        21
-#define P1_TX_PIN        22
-#define P1_TRIGGER_PIN   25
 #define P1_BAUD_RATE     115200
 #define P1_BUFFER_SIZE   2048   // telegram buffer (task stack)
 
@@ -845,9 +843,13 @@ void P1Reader::p1ReaderTask(void* pvParameters) {
 void P1Reader::begin() {
   #if ENABLE_P1_READER
     // Setup trigger pin for continuous meter reading (HIGH = continuous mode)
+    #if BOARD_HAS_P1_TRIGGER
     pinMode(P1_TRIGGER_PIN, OUTPUT);
     digitalWrite(P1_TRIGGER_PIN, HIGH);
-    SerialConsole::println("P1 trigger pin (GPIO 25) set to HIGH for continuous mode");
+    SerialConsole::println("P1 trigger pin (GPIO " + String(P1_TRIGGER_PIN) + ") set to HIGH for continuous mode");
+    #else
+    SerialConsole::println("P1 trigger is held on by hardware");
+    #endif
     delay(100);  // Give meter time to wake up
 
     // Deferred init: task does Serial1.setRxBufferSize/begin() after 4s to avoid WDT in setup()
@@ -878,7 +880,7 @@ void P1Reader::loop() {
     if (lastCheck == 0) lastCheck = millis();
     if (millis() - lastCheck < 5000) return;
     lastCheck = millis();
-    SerialConsole::println("[P1] Serial1 init from main loop (GPIO 21/22, 115200)...");
+    SerialConsole::println("[P1] Serial1 init from main loop (RX GPIO " + String(P1_RX_PIN) + ", 115200)...");
     // Initialize Serial1 with larger RX buffer to prevent overflow at 115200 baud
     Serial1.setRxBufferSize(1024);  // Increase from default 256 to 1024 bytes
     Serial1.begin(P1_BAUD_RATE, SERIAL_8N1, P1_RX_PIN, P1_TX_PIN);

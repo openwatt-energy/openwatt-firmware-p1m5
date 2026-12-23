@@ -1,5 +1,6 @@
 #include "web_api.h"
 #include "config.h"
+#include "net_link.h"
 #include "wifi_manager.h"
 #include "serial_console.h"
 #include "web_ui.h"
@@ -7,6 +8,9 @@
 #include "generated/templates.h"
 #include <ESPmDNS.h>
 #include <nvs.h>
+#if CONFIG_IDF_TARGET_ESP32S3
+#include <soc/rtc_cntl_reg.h>
+#endif
 
 #if ENABLE_MQTT
 #include "mqtt_client.h"
@@ -120,8 +124,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     // Read values (keys should exist from initialization, so no errors)
     doc["email"] = getNvsString("email");
 
-    if (WiFiManager::isConnected()) {
-      doc["dongle_ip"] = WiFiManager::getIP();
+    if (NetLink::isUp()) {
+      doc["dongle_ip"] = NetLink::localIP().toString();
     } else {
       doc["dongle_ip"] = WiFiManager::getAPIP();
     }
@@ -157,6 +161,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     JsonDocument doc;
 
     doc["wifi_connected"] = WiFiManager::isConnected();
+    doc["ethernet_connected"] = NetLink::ethernetUp();
+    doc["network"] = NetLink::activeName();
     doc["meter_connected"] = P1Reader::isConnected();
     #if ENABLE_MQTT
     doc["cloud_connected"] = MQTTClient::isConnected();
@@ -542,13 +548,19 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   server.on("/api/system/bootloader", HTTP_PATCH, [](AsyncWebServerRequest *request){
     request->send(200, "application/json", "{\"status\":\"entering_bootloader\",\"message\":\"GPIO0 low + reset. Run esptool within a few seconds.\"}");
     delay(500);
+#if CONFIG_IDF_TARGET_ESP32S3
+    // The S3 has a register for this; GPIO0 is not held low across a restart.
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+#else
     const int bootPin = 0;  // GPIO0 = BOOT on most ESP32 boards
     pinMode(bootPin, OUTPUT);
     digitalWrite(bootPin, LOW);
     delay(200);
+#endif
     ESP.restart();
   });
 
+  #if ENABLE_OTA
   // POST /api/system/ota-pull - download and flash from URL. Query: url= (e.g. ?url=http://192.0.2.1:28214/firmware.bin)
   server.on("/api/system/ota-pull", HTTP_POST, [](AsyncWebServerRequest *request){
     String url = request->hasParam("url", true) ? request->getParam("url", true)->value() : "";
@@ -557,8 +569,9 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
       return;
     }
     request->send(202, "application/json", "{\"status\":\"downloading\",\"url\":\"" + url + "\"}");
-    OTAClient::downloadAndApplyFromURL(url);
+    OTAUpdate::requestPull(url);
   });
+  #endif
 
   // PATCH /api/system/check-update
   #if ENABLE_OTA
@@ -569,8 +582,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     serializeJson(doc, response);
     request->send(200, "application/json", response);
 
-    // Trigger OTA check (non-blocking, will reboot if update found)
-    OTAUpdate::checkUpdate();
+    // Runs from the main loop; reboots if an update is found
+    OTAUpdate::requestCheck();
   });
   #else
   server.on("/api/system/check-update", HTTP_PATCH, [](AsyncWebServerRequest *request){

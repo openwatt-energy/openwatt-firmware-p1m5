@@ -13,7 +13,8 @@
 
 ## Build System
 
-- `platformio.ini` — environments: `openwatt` (default), `soliseco`
+- `platformio.ini` — environments: `openwatt` (default), `soliseco`,
+  `openwatt-s3` (ESP32-S3 + W5500 Ethernet board, see `src/board.h`)
 - `src/customer_config.py` — generates `src/customer_config.h` from
   `src/customers/<env>.json` (run as PlatformIO pre-script, or standalone:
   `python3 src/customer_config.py src/customers/openwatt.json`)

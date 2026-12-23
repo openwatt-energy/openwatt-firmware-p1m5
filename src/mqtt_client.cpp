@@ -2,6 +2,7 @@
 #include "mqtt_auth.h"
 #include "serial_console.h"
 #include "debug_logger.h"
+#include "net_link.h"
 
 #define DEFAULT_MQTT_PORT MQTT_BROKER_PORT
 
@@ -129,6 +130,8 @@ void MQTTClient::reconnect() {
   }
   lastReconnectAttempt = now;
 
+  if (!NetLink::isUp()) return;
+
   if (!client->connected()) {
     LOG_INFO(MODULE_MQTT, "Attempting MQTT connection to %s:%d...", config.host.c_str(), config.port);
 
@@ -150,6 +153,14 @@ void MQTTClient::reconnect() {
       int state = client->state();
       LOG_ERROR(MODULE_MQTT, "MQTT connection failed, state: %d", state);
     }
+  }
+}
+
+void MQTTClient::dropConnection() {
+  if (useSecure) {
+    wifiClientSecure.stop();
+  } else {
+    wifiClientPlain.stop();
   }
 }
 

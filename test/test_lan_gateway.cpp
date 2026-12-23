@@ -9,6 +9,7 @@
 #include "lan_modbus_codec.h"
 #include "lan_security.h"
 #include "lan_speedwire_codec.h"
+#include "ota_image.h"
 
 static constexpr uint32_t kLocalIp = 0xC0A8010Au;      // 192.168.1.10
 static constexpr uint32_t kSubnetMask24 = 0xFFFFFF00u; // /24
@@ -1721,4 +1722,20 @@ void test_nonblocking_connect_timeout_and_unreachable_skip_http_probe(void) {
     const uint32_t worstCase24Ms =
         1500u + 900u + 253u * (static_cast<uint32_t>(LanDiscovery::TIER2_CONNECT_TIMEOUT_MS) + 2u);
     TEST_ASSERT_TRUE(worstCase24Ms < LanDiscovery::DEEP_SCAN_MAX_DURATION_MS);
+}
+
+// ============================================================================
+// OTA image header
+// ============================================================================
+
+void test_ota_image_rejects_other_chips(void) {
+    uint8_t header[OtaImage::HEADER_BYTES] = {0xE9u};
+    TEST_ASSERT_TRUE(OtaImage::matchesChip(header, sizeof(header), 0u));   // ESP32
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 9u));  // S3
+    header[12] = 9u;
+    TEST_ASSERT_TRUE(OtaImage::matchesChip(header, sizeof(header), 9u));
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 0u));
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header) - 1u, 9u));
+    header[0] = 0x3Cu;  // e.g. an HTML error page
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 9u));
 }

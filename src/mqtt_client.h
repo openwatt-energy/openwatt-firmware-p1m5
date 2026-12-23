@@ -25,6 +25,8 @@ public:
   static void loop();
   static void reconnect();
   static bool isConnected();
+  /** Drop the socket without a goodbye, e.g. when the network path changed. */
+  static void dropConnection();
   static void publish(const String& topic, const String& payload);
   static void setMessageCallback(MQTTMessageCallback callback);
   static MQTTConfig getConfig();

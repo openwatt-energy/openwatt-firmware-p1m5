@@ -32,6 +32,11 @@ public:
   static void checkStatus(Preferences& prefs);
   /** Enable AP mode (for when user needs to reconfigure) */
   static void enableAP();
+
+private:
+  static void start(Preferences& prefs);
+  /** Boards with Ethernet: run WiFi only while Ethernet is down. */
+  static bool superviseFallback(Preferences& prefs);
 };
 
 #endif
