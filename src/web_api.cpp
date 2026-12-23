@@ -5,6 +5,7 @@
 #include "web_ui.h"
 #include "ota_client.h"
 #include "generated/templates.h"
+#include <ESPmDNS.h>
 #include <nvs.h>
 
 #if ENABLE_MQTT
@@ -17,6 +18,12 @@
 
 #define DEFAULT_MQTT_PORT 1883
 #define NVS_NAMESPACE "openwatt"
+
+namespace {
+constexpr char HOMEWIZARD_TYPE[] = "HWE-P1";
+constexpr char HOMEWIZARD_NAME[] = "P1 Meter";
+constexpr char HOMEWIZARD_API_VERSION[] = "v1";
+}
 
 static String getNvsString(const char* key) {
   nvs_handle_t h;
@@ -58,6 +65,37 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   WebAPI::prefs = &prefs;
   WebAPI::deviceId = devId;
   WebAPI::serialNumber = serial;
+
+  // HomeWizard P1 local API discovery. The existing serial hostname and other
+  // mDNS services are left unchanged; the SRV record points clients to port 80.
+  String homeWizardSerial = WiFi.macAddress();
+  homeWizardSerial.replace(":", "");
+  homeWizardSerial.toLowerCase();
+
+  if (MDNS.addService("hwenergy", "tcp", 80)) {
+    MDNS.addServiceTxt("hwenergy", "tcp", "api_enabled", "1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "path", "/api/v1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "serial", homeWizardSerial.c_str());
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_name", HOMEWIZARD_NAME);
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_type", HOMEWIZARD_TYPE);
+  } else {
+    SerialConsole::println("[HomeWizard] Could not register the mDNS service");
+  }
+
+  server.on("/api", HTTP_GET, [homeWizardSerial](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["product_type"] = HOMEWIZARD_TYPE;
+    doc["product_name"] = HOMEWIZARD_NAME;
+    doc["serial"] = homeWizardSerial;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["api_version"] = HOMEWIZARD_API_VERSION;
+    String response;
+    serializeJson(doc, response);
+    request->send(200, "application/json", response);
+  }).setFilter([](AsyncWebServerRequest *request) {
+    // ESPAsyncWebServer also matches subpaths; keep the other API routes.
+    return request->url() == "/api";
+  });
 
   // GET /api/config
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){
