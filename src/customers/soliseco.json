@@ -15,7 +15,8 @@
   },
   "features": {
     "json_api_enabled": true,
-    "mqtt_settings_ui": false
+    "mqtt_settings_ui": false,
+    "marstek_ct003": true
   },
   "theme": {
     "primary": "#22c55e",

@@ -4,6 +4,9 @@
 #include "serial_console.h"
 #include "web_ui.h"
 #include "ota_client.h"
+#if ENABLE_MARSTEK_CT003
+#include "marstek_ct003/service.h"
+#endif
 #include "generated/templates.h"
 #include <nvs.h>
 
@@ -47,6 +50,23 @@ static String getThemeColor(const char* key) {
   if (strcmp(key, "text") == 0) return THEME_TEXT;
   if (strcmp(key, "accent") == 0) return THEME_ACCENT;
   return "";
+}
+
+static void sendCt003Status(AsyncWebServerRequest *request) {
+  JsonDocument doc;
+#if ENABLE_MARSTEK_CT003
+  doc["supported"] = true;
+  doc["enabled"] = MarstekCT003::isEnabled();
+  doc["listening"] = MarstekCT003::isListening();
+  doc["identity"] = MarstekCT003::identity();
+  doc["active_batteries"] = MarstekCT003::activeBatteryCount();
+#else
+  doc["supported"] = false;
+  doc["enabled"] = false;
+#endif
+  String response;
+  serializeJson(doc, response);
+  request->send(200, "application/json", response);
 }
 
 Preferences* WebAPI::prefs = nullptr;
@@ -114,6 +134,40 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     String response;
     serializeJson(doc, response);
     request->send(200, "application/json", response);
+  });
+
+  // CT003 is compiled only into the Soliseco profile and is runtime opt-in.
+  server.on("/api/ct003", HTTP_GET, [](AsyncWebServerRequest *request) {
+    sendCt003Status(request);
+  });
+
+  server.on("/api/ct003", HTTP_PATCH, [](AsyncWebServerRequest *request) {
+#if ENABLE_MARSTEK_CT003
+    if (!request->hasParam("enabled")) {
+      request->send(400, "application/json", "{\"error\":\"Missing enabled parameter\"}");
+      return;
+    }
+    const String value = request->getParam("enabled")->value();
+    bool enable;
+    if (value == "1" || value == "true") {
+      enable = true;
+    } else if (value == "0" || value == "false") {
+      enable = false;
+    } else {
+      request->send(400, "application/json", "{\"error\":\"enabled must be 0 or 1\"}");
+      return;
+    }
+
+    MarstekCT003::setEnabled(enable);
+    if (enable && !MarstekCT003::isEnabled()) {
+      request->send(500, "application/json", "{\"error\":\"Could not start CT003 UDP service\"}");
+      return;
+    }
+    WebAPI::prefs->putBool(NVS_KEY_CT003_ENABLED, enable);
+    sendCt003Status(request);
+#else
+    request->send(404, "application/json", "{\"error\":\"CT003 is not supported by this build\"}");
+#endif
   });
 
   // GET /api/system

@@ -28,6 +28,10 @@
 #include "p1_reader.h"
 #include "p1_dispatch.h"
 #include "web_api.h"
+#if ENABLE_MARSTEK_CT003
+#include "marstek_ct003/service.h"
+#include "marstek_ct003_meter.h"
+#endif
 #include "led_handler.h"
 #if ENABLE_MQTT
 #include "mqtt_client.h"
@@ -652,6 +656,13 @@ void onP1DataReceived(const P1Data& data) {
 
   latestData.valid = true;
 
+#if ENABLE_MARSTEK_CT003
+  if (data.valid && MarstekCT003::isEnabled()) {
+    const auto ctGrid = makeCT003Grid(latestData);
+    if (ctGrid.valid) MarstekCT003::publishGrid(ctGrid, millis());
+  }
+#endif
+
   WebAPI::setLatestData(latestData);
   publishToMQTT(latestData);
   broadcastToWebSocket(latestData);
@@ -835,6 +846,10 @@ void setup() {
   SerialConsole::flush();
   yield();
   WiFiManager::begin(preferences, state.deviceId);
+#if ENABLE_MARSTEK_CT003
+  // Runtime opt-in only: no task or UDP socket is created by default.
+  MarstekCT003::setEnabled(preferences.getBool(NVS_KEY_CT003_ENABLED, false));
+#endif
   // Set LED to blue (AP mode active, trying to connect)
   LEDHandler::setAPMode(true, false, true);
   yield();

@@ -87,6 +87,10 @@ def generate_header(config, customer_name):
     lines.extend([
         f'#define JSON_API_ENABLED {1 if features.get("json_api_enabled", True) else 0}',
         f'#define MQTT_SETTINGS_UI_ENABLED {1 if features.get("mqtt_settings_ui", False) else 0}',
+    ])
+    if features.get("marstek_ct003", False):
+        lines.append("#define ENABLE_MARSTEK_CT003 1")
+    lines.extend([
         "",
         "// Theme Colors (CSS hex values)",
     ])

@@ -42,6 +42,16 @@
         </div>
         <div class="mt-4"><button type=button onclick="fetch('/api/system/clear-wifi',{method:'PATCH'}).then(()=>{alert('WiFi cleared! Refresh page.');window.location.reload();}).catch(e=>alert('Error: '+e))" class="px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 text-sm font-medium">Clear WiFi & Stop Reconnecting</button></div>
 
+        <div id=ct003Card style="display:none" class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 mb-6 mt-6">
+            <h2 class="text-lg font-semibold text-gray-900 mb-4">Marstek CT003 Meter Emulation</h2>
+            <p class="text-sm text-gray-500 mb-4">Optional UDP meter emulation for Marstek batteries. No Bluetooth service is advertised.</p>
+            <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" id="ct003Enabled" onchange="setCt003Enabled(this)" class="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500">
+                <span class="text-sm font-medium text-gray-700">Enable CT003 UDP meter</span>
+            </label>
+            <div id=ct003Status class="mt-3 text-sm text-gray-600">Checking support...</div>
+        </div>
+
         <!-- Advanced Settings (Creos) -->
         <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 mb-6 mt-6">
             <h2 class="text-lg font-semibold text-gray-900 mb-4">Advanced Settings</h2>
@@ -103,6 +113,45 @@
         }
 
         fetch('/api/system').then(r=>r.json()).then(d=>{document.getElementById('settingsVersion').textContent='FW '+d.firmware_version;});
+
+        function renderCt003Status(data) {
+            const card = document.getElementById('ct003Card');
+            card.style.display = data.supported ? '' : 'none';
+            if (!data.supported) return;
+            document.getElementById('ct003Enabled').checked = !!data.enabled;
+            const status = document.getElementById('ct003Status');
+            if (!data.enabled) {
+                status.textContent = 'Disabled';
+            } else if (!data.listening) {
+                status.textContent = 'Enabled, waiting for Wi-Fi';
+            } else {
+                const identity = data.identity ? ' · ' + data.identity : '';
+                status.textContent = 'Listening on UDP 12345' + identity + ' · ' + data.active_batteries + ' active batteries';
+            }
+        }
+
+        function refreshCt003Status() {
+            fetch('/api/ct003').then(r=>r.json()).then(renderCt003Status).catch(()=>{});
+        }
+
+        function setCt003Enabled(checkbox) {
+            const desired = checkbox.checked;
+            checkbox.disabled = true;
+            fetch('/api/ct003?enabled=' + (desired ? '1' : '0'), {method:'PATCH'})
+                .then(async response => {
+                    const data = await response.json();
+                    if (!response.ok) throw new Error(data.error || 'CT003 update failed');
+                    return data;
+                })
+                .then(renderCt003Status)
+                .catch(error => {
+                    checkbox.checked = !desired;
+                    document.getElementById('ct003Status').textContent = error.message;
+                })
+                .finally(() => { checkbox.disabled = false; });
+        }
+
+        refreshCt003Status();
 
         fetch('/api/config').then(r=>r.json()).then(data=>{
             if(data.wifi&&data.wifi.ssid) document.getElementById('wifiSSID').value=data.wifi.ssid;

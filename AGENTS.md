@@ -41,6 +41,11 @@ Each customer has a JSON file in `src/customers/`:
 
 The `ota.firmware_url` field defaults to `https://api.openwatt.eu/api/p1m5/firmware` if omitted.
 
+Set `"marstek_ct003": true` inside `features` to compile the optional CT003 UDP
+meter service (currently only in `soliseco.json`). It is disabled at runtime by
+default; users enable it from the settings page or `PATCH /api/ct003?enabled=1`.
+No Bluetooth stack is used and the standard partition table is unchanged.
+
 ## Coding Conventions
 
 - Indentation: 4 spaces
