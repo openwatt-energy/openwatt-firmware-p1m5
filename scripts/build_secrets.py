@@ -22,4 +22,4 @@ for env_var, macro in SECRETS.items():
     value = os.environ.get(env_var, "").strip()
     if value:
         env.Append(BUILD_FLAGS=['-D{}=\\"{}\\"'.format(macro, value)])
-        print("build_secrets: {} -> {}={!r}".format(env_var, macro, value))
+        print("build_secrets: {} supplied".format(env_var))
