@@ -8,6 +8,9 @@
 #include <nvs.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#ifdef MDNS_LAN_HOSTNAME
+#include <ESPmDNS.h>
+#endif
 
 // WiFi credentials stored using Preferences API (more reliable than direct NVS)
 #define PREFS_NAMESPACE "openwatt"
@@ -45,6 +48,146 @@ static void configureWiFiCountry() {
       " policy=" + String(country.policy == WIFI_COUNTRY_POLICY_MANUAL ? "manual" : "auto")
     );
   }
+}
+
+namespace {
+constexpr uint32_t setupTimeoutMs = 30000;
+constexpr uint32_t successApHoldMs = 10000;
+constexpr uint32_t failedApHoldMs = 30000;
+
+#ifdef MDNS_LAN_HOSTNAME
+void updateLanHostname(uint32_t ip) {
+  static uint32_t advertisedIp = 0;
+  if (advertisedIp == ip) return;
+
+  if (advertisedIp) {
+    if (mdns_delegate_hostname_remove(MDNS_LAN_HOSTNAME) != ESP_OK) return;
+    advertisedIp = 0;
+  }
+  if (!ip) return;
+
+  mdns_ip_addr_t address{};
+  address.addr.type = ESP_IPADDR_TYPE_V4;
+  address.addr.u_addr.ip4.addr = ip;
+  if (mdns_delegate_hostname_add(MDNS_LAN_HOSTNAME, &address) == ESP_OK) {
+    advertisedIp = ip;
+    SerialConsole::println("[mDNS] http://" MDNS_LAN_HOSTNAME ".local/ -> " +
+                           IPAddress(ip).toString());
+  }
+}
+#endif
+
+struct SetupCredentials {
+  char ssid[33];
+  char password[65];
+};
+
+portMUX_TYPE setupLock = portMUX_INITIALIZER_UNLOCKED;
+WiFiSetupStatus setupProgress;
+SetupCredentials setupCredentials{};
+uint32_t setupStartedAt = 0;
+
+void completeSetup(WiFiSetupState state, uint32_t ip = 0) {
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&setupLock);
+  setupProgress.state = state;
+  setupProgress.ip = ip;
+  setupProgress.completedAt = now;
+  memset(&setupCredentials, 0, sizeof(setupCredentials));
+  portEXIT_CRITICAL(&setupLock);
+}
+
+bool checkSetup(Preferences& prefs, const WiFiSetupStatus& current, wl_status_t status, uint32_t now) {
+  if (!current.pending()) return false;
+
+  if (current.state == WiFiSetupState::Queued) {
+    portENTER_CRITICAL(&setupLock);
+    setupProgress.state = WiFiSetupState::Disconnecting;
+    portEXIT_CRITICAL(&setupLock);
+
+    if (!apEnabled) WiFiManager::enableAP();
+    esp_wifi_scan_stop();
+    WiFi.disconnect();
+    wifiConnected = false;
+#ifdef MDNS_LAN_HOSTNAME
+    updateLanHostname(0);
+#endif
+    connectAttempts = 0;
+    setupStartedAt = millis();
+    return true;
+  }
+
+  if (current.state == WiFiSetupState::Disconnecting) {
+    // Arduino's WiFi.begin can reuse an existing association to the same SSID.
+    // Wait for the disconnect event so the submitted password is tested.
+    if (status != WL_CONNECTED) {
+      portENTER_CRITICAL(&setupLock);
+      setupProgress.state = WiFiSetupState::Connecting;
+      portEXIT_CRITICAL(&setupLock);
+
+      setupStartedAt = millis();
+      if (esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK) {
+        WiFi.begin(setupCredentials.ssid, setupCredentials.password);
+        return true;
+      }
+    } else if (now - setupStartedAt < 4000) {
+      return true;
+    }
+  } else {
+    const uint32_t ip = WiFi.localIP();
+    if (status == WL_CONNECTED && ip && WiFi.SSID() == setupCredentials.ssid) {
+      const auto previous = WiFiManager::loadCredentials(prefs);
+      WiFiManager::saveCredentials(prefs, setupCredentials.ssid, setupCredentials.password);
+      if (prefs.getString(PREFS_KEY_WIFI_SSID) == setupCredentials.ssid &&
+          prefs.getString(PREFS_KEY_WIFI_PASS) == setupCredentials.password) {
+        completeSetup(WiFiSetupState::Success, ip);
+        return true;
+      }
+      WiFiManager::saveCredentials(prefs, previous.ssid, previous.password);
+    } else if (now - setupStartedAt < setupTimeoutMs) {
+      return true;
+    }
+  }
+
+  WiFi.disconnect();
+  apEnabledStartTime = millis();
+  completeSetup(WiFiSetupState::Failed);
+  WiFiManager::reconnect(prefs);
+  return true;
+}
+}  // namespace
+
+bool WiFiSetupStatus::pending() const {
+  return state == WiFiSetupState::Queued || state == WiFiSetupState::Disconnecting ||
+         state == WiFiSetupState::Connecting;
+}
+
+uint32_t WiFiSetupStatus::redirectDelayMs() const {
+  const uint32_t elapsed = millis() - completedAt;
+  return elapsed < successApHoldMs ? successApHoldMs - elapsed : 0;
+}
+
+uint32_t WiFiManager::startSetup(const char* ssid, const char* password) {
+  uint32_t id = 0;
+  portENTER_CRITICAL(&setupLock);
+  if (!setupProgress.pending()) {
+    id = setupProgress.id + 1;
+    if (!id) id = 1;
+    setupProgress = WiFiSetupStatus{};
+    setupProgress.id = id;
+    setupProgress.state = WiFiSetupState::Queued;
+    strlcpy(setupCredentials.ssid, ssid, sizeof(setupCredentials.ssid));
+    strlcpy(setupCredentials.password, password, sizeof(setupCredentials.password));
+  }
+  portEXIT_CRITICAL(&setupLock);
+  return id;
+}
+
+WiFiSetupStatus WiFiManager::setupStatus() {
+  portENTER_CRITICAL(&setupLock);
+  const auto status = setupProgress;
+  portEXIT_CRITICAL(&setupLock);
+  return status;
 }
 
 void WiFiManager::begin(Preferences& prefs, const String& deviceId) {
@@ -322,6 +465,11 @@ void WiFiManager::checkStatus(Preferences& prefs) {
 #endif
   wl_status_t status = WiFi.status();
   unsigned long now = millis();
+  const auto provisioning = setupStatus();
+  if (checkSetup(prefs, provisioning, status, now)) return;
+#ifdef MDNS_LAN_HOSTNAME
+  updateLanHostname(status == WL_CONNECTED ? static_cast<uint32_t>(WiFi.localIP()) : 0);
+#endif
 
   if (status == WL_CONNECTED) {
     if (!wifiConnected) {
@@ -330,14 +478,16 @@ void WiFiManager::checkStatus(Preferences& prefs) {
       connectAttempts = 0;
       SerialConsole::println("WiFi connected: " + WiFi.localIP().toString());
       SerialConsole::println("WiFi RSSI: " + String(WiFi.RSSI()) + " dBm");
-
-      // Disable AP to save resources
-      if (apEnabled) {
-        SerialConsole::println("WiFi connected, disabling AP...");
-        WiFi.softAPdisconnect(true);
-        WiFi.mode(WIFI_STA);
-        apEnabled = false;
-      }
+    }
+    // Keep the configuration page reachable long enough to show the result.
+    const auto sinceSetup = now - provisioning.completedAt;
+    const bool holdAp = (provisioning.state == WiFiSetupState::Success && sinceSetup < successApHoldMs) ||
+                        (provisioning.state == WiFiSetupState::Failed && sinceSetup < failedApHoldMs);
+    if (apEnabled && !holdAp) {
+      SerialConsole::println("WiFi connected, disabling AP...");
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      apEnabled = false;
     }
     // Connected - all good
     return;

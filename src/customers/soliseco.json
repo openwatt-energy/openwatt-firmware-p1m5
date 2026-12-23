@@ -5,7 +5,8 @@
   "ap_ssid_prefix": "SolisEco",
   "mdns": {
     "service": "solisecoreader",
-    "instance": "SolisecoReader"
+    "instance": "SolisecoReader",
+    "hostname": "SolisecoReader"
   },
   "salt_string": "CHANGE_ME_SALT",
   "mqtt": {

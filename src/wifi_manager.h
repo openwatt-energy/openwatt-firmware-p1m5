@@ -12,6 +12,17 @@ struct WiFiConfig {
   String apSSID;
 };
 
+enum class WiFiSetupState { Idle, Queued, Disconnecting, Connecting, Success, Failed };
+
+struct WiFiSetupStatus {
+  uint32_t id = 0;
+  WiFiSetupState state = WiFiSetupState::Idle;
+  uint32_t ip = 0;
+  uint32_t completedAt = 0;
+  bool pending() const;
+  uint32_t redirectDelayMs() const;
+};
+
 class WiFiManager {
 public:
   static void begin(Preferences& prefs, const String& deviceId);
@@ -28,6 +39,8 @@ public:
   static WiFiConfig loadCredentials(Preferences& prefs);
   /** Saved SSID from NVS (for API display when not connected). */
   static String getSavedSSID(Preferences& prefs);
+  static uint32_t startSetup(const char* ssid, const char* password);
+  static WiFiSetupStatus setupStatus();
   /** Check WiFi status and handle connection state machine */
   static void checkStatus(Preferences& prefs);
   /** Enable AP mode (for when user needs to reconfigure) */

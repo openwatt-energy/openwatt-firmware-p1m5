@@ -958,7 +958,13 @@ void loop() {
     if (lastPath != NetLink::Path::None) MQTTClient::dropConnection();
     lastPath = path;
   }
-  MQTTClient::reconnect();
+  // While WiFi settings are being tried, MQTT waits unless Ethernet carries it.
+  const auto wifiSetup = WiFiManager::setupStatus();
+  const bool switchingWiFi = wifiSetup.pending() ||
+    (wifiSetup.state == WiFiSetupState::Success && (WiFi.getMode() & WIFI_AP));
+  if (NetLink::isUp() && (NetLink::ethernetUp() || !switchingWiFi)) {
+    MQTTClient::reconnect();
+  }
   MQTTClient::loop();
   #if ENABLE_LAN_GATEWAY
   LanGateway::loop();
