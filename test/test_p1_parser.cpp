@@ -75,6 +75,34 @@ void test_parse_valid_telegram(void) {
   TEST_ASSERT_FLOAT_WITHIN(0.001, 0.020, data.maxDemand13M);
 }
 
+void test_parse_zero_power_is_present(void) {
+  P1Data zero = P1Reader::parseTelegram(String(
+    "/FLU5\\TEST_A\r\n\r\n0-0:1.0.0(261224155050W)\r\n"
+    "1-0:1.4.0(00.000*kW)\r\n1-0:1.7.0(00.000*kW)\r\n1-0:2.7.0(00.000*kW)\r\n!0000"));
+  TEST_ASSERT_TRUE(zero.hasPowerConsumed);
+  TEST_ASSERT_TRUE(zero.hasPowerProduced);
+  TEST_ASSERT_TRUE(zero.hasAvgDemand);
+
+  P1Data absent = P1Reader::parseTelegram(String(
+    "/FLU5\\TEST_A\r\n\r\n0-0:1.0.0(261224155050W)\r\n1-0:2.7.0()\r\n!0000"));
+  TEST_ASSERT_TRUE(absent.valid);
+  TEST_ASSERT_FALSE(absent.hasPowerConsumed);
+  TEST_ASSERT_FALSE(absent.hasPowerProduced);
+  TEST_ASSERT_FALSE(absent.hasAvgDemand);
+}
+
+void test_parse_13_month_peak(void) {
+  P1Data data = P1Reader::parseTelegram(String(
+    "/FLU5\\TEST_A\r\n\r\n0-0:1.0.0(261224155050W)\r\n"
+    "0-0:98.1.0(3)(1-0:1.6.0)(1-0:1.6.0)(260101000000W)(251208223000W)(03.992*kW)"
+    "(260201000000W)(260127223000W)(12.076*kW)(260301000000W)(260214234500W)(10.976*kW)\r\n!0000"));
+  TEST_ASSERT_FLOAT_WITHIN(0.001, 12.076, data.maxDemand13M);
+
+  P1Data empty = P1Reader::parseTelegram(String(
+    "/FLU5\\TEST_A\r\n\r\n0-0:1.0.0(261224155050W)\r\n0-0:98.1.0(0)(1-0:1.6.0)(1-0:1.6.0)\r\n!0000"));
+  TEST_ASSERT_FLOAT_WITHIN(0.001, 0.0, empty.maxDemand13M);
+}
+
 void test_parse_invalid_telegram_no_crc(void) {
   P1Data data = P1Reader::parseTelegram(String(INVALID_TELEGRAM_NO_CRC));
   

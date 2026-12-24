@@ -42,6 +42,27 @@ static float extractFloatValue(const String& line) {
   return valueStr.toFloat();
 }
 
+// True when the first value on the line is a number, including 0.
+static bool hasNumericValue(const String& line) {
+  int startIdx = line.indexOf('(');
+  return startIdx != -1 && startIdx + 1 < (int)line.length() && isdigit(line.charAt(startIdx + 1));
+}
+
+// Highest "(value*unit)" on a line. 0-0:98.1.0 starts with the number of months
+// and holds one value per month, so the first value is not a power.
+static float extractHighestValue(const String& line) {
+  float highest = 0.0;
+  int starIdx = line.indexOf('*');
+  while (starIdx != -1) {
+    int startIdx = starIdx;
+    while (startIdx > 0 && line.charAt(startIdx - 1) != '(') startIdx--;
+    float value = line.substring(startIdx, starIdx).toFloat();
+    if (value > highest) highest = value;
+    starIdx = line.indexOf('*', starIdx + 1);
+  }
+  return highest;
+}
+
 static String extractStringValue(const String& line) {
   int startIdx = line.indexOf('(');
   int endIdx = line.indexOf(')');
@@ -222,18 +243,21 @@ P1Data P1Reader::parseTelegram(const String& telegram) {
     }
     else if (line.indexOf("1-0:1.7.0(") != -1) {
       data.powerConsumed = extractFloatValue(line);
+      data.hasPowerConsumed = hasNumericValue(line);
       SerialConsole::println("  -> Power Consumed: " + String(data.powerConsumed));
     }
     else if (line.indexOf("1-0:2.7.0(") != -1) {
       data.powerProduced = extractFloatValue(line);
+      data.hasPowerProduced = hasNumericValue(line);
       SerialConsole::println("  -> Power Produced: " + String(data.powerProduced));
     }
     else if (line.indexOf("1-0:1.4.0(") != -1) {
       data.avgDemand = extractFloatValue(line);
+      data.hasAvgDemand = hasNumericValue(line);
       SerialConsole::println("  -> Avg Demand: " + String(data.avgDemand));
     }
     else if (line.indexOf("0-0:98.1.0(") != -1) {
-      data.maxDemand13M = extractFloatValue(line);
+      data.maxDemand13M = extractHighestValue(line);
     }
     // Additional OBIS codes for complete Fluvius meter support
     else if (line.indexOf("0-0:96.1.4(") != -1) {
