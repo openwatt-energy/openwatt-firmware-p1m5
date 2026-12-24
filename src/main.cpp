@@ -24,6 +24,7 @@
 #include "config.h"
 
 #include "serial_console.h"
+#include "net_link.h"
 #include "wifi_manager.h"
 #include "p1_reader.h"
 #include "p1_dispatch.h"
@@ -372,7 +373,7 @@ void publishMQTTStatus() {
   // System stats
   doc["reboots"] = rebootCount;
   doc["uptime"] = millis() / 1000;  // seconds
-  doc["dongle_ip"] = WiFiManager::getIP();
+  doc["dongle_ip"] = NetLink::isUp() ? NetLink::localIP().toString() : String("");
   doc["fw_ver"] = FIRMWARE_VERSION;
 
   // Customer info
@@ -830,7 +831,8 @@ void setup() {
   yield();
   delay(100);
 
-  // Setup WiFi
+  // Ethernet first (no-op on boards without it), WiFi as fallback
+  NetLink::begin(state.serialNumber);
   SerialConsole::println("Setting up WiFi...");
   SerialConsole::flush();
   yield();
@@ -931,7 +933,7 @@ void setup() {
 
   SerialConsole::println("");
   SerialConsole::println("*** Starting OpenWatt application ***");
-  SerialConsole::println("Web UI: http://" + WiFiManager::getAPIP());
+  SerialConsole::println("Web UI: http://" + (NetLink::isUp() ? NetLink::localIP().toString() : WiFiManager::getAPIP()));
   SerialConsole::println("");
   SerialConsole::flush();
   yield();
@@ -948,7 +950,21 @@ void loop() {
 
   // Maintain MQTT connection (if enabled)
   #if ENABLE_MQTT
-  MQTTClient::reconnect();
+  // A socket opened over one interface does not survive a move to the other.
+  static NetLink::Path lastPath = NetLink::Path::None;
+  const NetLink::Path path = NetLink::activePath();
+  if (path != lastPath) {
+    SerialConsole::println("[NET] Active network: " + String(NetLink::activeName()));
+    if (lastPath != NetLink::Path::None) MQTTClient::dropConnection();
+    lastPath = path;
+  }
+  // While WiFi settings are being tried, MQTT waits unless Ethernet carries it.
+  const auto wifiSetup = WiFiManager::setupStatus();
+  const bool switchingWiFi = wifiSetup.pending() ||
+    (wifiSetup.state == WiFiSetupState::Success && (WiFi.getMode() & WIFI_AP));
+  if (NetLink::isUp() && (NetLink::ethernetUp() || !switchingWiFi)) {
+    MQTTClient::reconnect();
+  }
   MQTTClient::loop();
   #if ENABLE_LAN_GATEWAY
   LanGateway::loop();
@@ -996,7 +1012,7 @@ void loop() {
         currentStatus != LEDStatus::OTA_IN_PROGRESS) {
 
       bool isAP = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
-      bool wifiConnected = WiFiManager::isConnected();
+      bool networkConnected = NetLink::isUp();
       bool meterConnected = P1Reader::isConnected();
 
       #if ENABLE_MQTT
@@ -1005,10 +1021,10 @@ void loop() {
       bool cloudConnected = false;
       #endif
 
-      if (isAP && !wifiConnected) { // If AP mode is active and we are not connected as STA
+      if (isAP && !networkConnected) { // AP mode is active and there is no other network
         LEDHandler::setAPMode(true, meterConnected, true);
       } else {
-        LEDHandler::setWiFiStatus(wifiConnected, meterConnected, cloudConnected);
+        LEDHandler::setWiFiStatus(networkConnected, meterConnected, cloudConnected);
       }
     }
 

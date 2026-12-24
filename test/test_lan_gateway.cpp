@@ -9,6 +9,7 @@
 #include "lan_modbus_codec.h"
 #include "lan_security.h"
 #include "lan_speedwire_codec.h"
+#include "ota_image.h"
 
 static constexpr uint32_t kLocalIp = 0xC0A8010Au;      // 192.168.1.10
 static constexpr uint32_t kSubnetMask24 = 0xFFFFFF00u; // /24
@@ -425,6 +426,47 @@ void test_speedwire_packet_and_reply_validation(void) {
 
     TEST_ASSERT_TRUE(LanSpeedwireCodec::isSunSpecMagic(0x5375u, 0x6E53u));
     TEST_ASSERT_FALSE(LanSpeedwireCodec::isSunSpecMagic(0x5375u, 0x6E54u));
+}
+
+void test_sunspec_string_decode(void) {
+    char out[33];
+    // "SolarEdge" NUL-padded across 16 registers
+    const uint16_t vendor[16] = {0x536Fu, 0x6C61u, 0x7245u, 0x6467u, 0x6500u};
+    LanSpeedwireCodec::decodeSunSpecString(vendor, 16u, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("SolarEdge", out);
+
+    // Truncates to capacity
+    char small[6];
+    LanSpeedwireCodec::decodeSunSpecString(vendor, 16u, small, sizeof(small));
+    TEST_ASSERT_EQUAL_STRING("Solar", small);
+
+    // Full-width string without NUL, space padding trimmed, control bytes dropped
+    const uint16_t padded[4] = {0x2053u, 0x4501u, 0x3548u, 0x2020u};
+    LanSpeedwireCodec::decodeSunSpecString(padded, 4u, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("SE5H", out);
+
+    // Unimplemented (0xFFFF) and null input decode to empty
+    const uint16_t blank[2] = {0xFFFFu, 0xFFFFu};
+    LanSpeedwireCodec::decodeSunSpecString(blank, 2u, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+    LanSpeedwireCodec::decodeSunSpecString(nullptr, 4u, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("", out);
+}
+
+void test_sunspec_alt_port_policy(void) {
+    using LanDiscovery::ScanScope;
+    using LanDiscovery::shouldProbeSunSpecAltPort;
+    TEST_ASSERT_TRUE(LanSecurity::isAllowedPort(LanSpeedwireCodec::SUNSPEC_ALT_PORT));
+    // Alive hosts: 502 refused, or 502 dropped with ARP resolved
+    TEST_ASSERT_TRUE(shouldProbeSunSpecAltPort(ScanScope::All, false, "tcp_refused", false));
+    TEST_ASSERT_TRUE(shouldProbeSunSpecAltPort(ScanScope::Modbus, false, "tcp_refused", false));
+    TEST_ASSERT_TRUE(shouldProbeSunSpecAltPort(ScanScope::All, false, "tcp_timeout", true));
+    // Absent hosts, 502 already open, HTTP-only scans, and disallowed IPs are skipped
+    TEST_ASSERT_FALSE(shouldProbeSunSpecAltPort(ScanScope::All, false, "tcp_timeout", false));
+    TEST_ASSERT_FALSE(shouldProbeSunSpecAltPort(ScanScope::All, true, "", true));
+    TEST_ASSERT_FALSE(shouldProbeSunSpecAltPort(ScanScope::Http, false, "tcp_refused", true));
+    TEST_ASSERT_FALSE(shouldProbeSunSpecAltPort(ScanScope::All, false, "ip_disallowed", true));
+    TEST_ASSERT_FALSE(shouldProbeSunSpecAltPort(ScanScope::All, false, nullptr, true));
 }
 
 // ============================================================================
@@ -1680,4 +1722,20 @@ void test_nonblocking_connect_timeout_and_unreachable_skip_http_probe(void) {
     const uint32_t worstCase24Ms =
         1500u + 900u + 253u * (static_cast<uint32_t>(LanDiscovery::TIER2_CONNECT_TIMEOUT_MS) + 2u);
     TEST_ASSERT_TRUE(worstCase24Ms < LanDiscovery::DEEP_SCAN_MAX_DURATION_MS);
+}
+
+// ============================================================================
+// OTA image header
+// ============================================================================
+
+void test_ota_image_rejects_other_chips(void) {
+    uint8_t header[OtaImage::HEADER_BYTES] = {0xE9u};
+    TEST_ASSERT_TRUE(OtaImage::matchesChip(header, sizeof(header), 0u));   // ESP32
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 9u));  // S3
+    header[12] = 9u;
+    TEST_ASSERT_TRUE(OtaImage::matchesChip(header, sizeof(header), 9u));
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 0u));
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header) - 1u, 9u));
+    header[0] = 0x3Cu;  // e.g. an HTML error page
+    TEST_ASSERT_FALSE(OtaImage::matchesChip(header, sizeof(header), 9u));
 }

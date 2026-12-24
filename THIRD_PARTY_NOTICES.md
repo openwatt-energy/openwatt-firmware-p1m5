@@ -11,7 +11,6 @@ license. Full license texts are available at the linked sources.
 | ArduinoJson | ^7.3.0 | MIT | https://github.com/bblanchon/ArduinoJson |
 | ESPAsyncWebServer | ^1.2.4 | LGPL-3.0 | https://github.com/me-no-dev/ESPAsyncWebServer |
 | AsyncTCP | ^1.1.1 | LGPL-3.0 | https://github.com/me-no-dev/AsyncTCP |
-| FastLED | ^3.9.4 | MIT | https://github.com/FastLED/FastLED |
 
 ## LGPL notice
 

@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <lwip/etharp.h>
+#include <lwip/netif.h>
+#include <lwip/priv/tcpip_priv.h>
 #include <lwip/sockets.h>
 #include <mdns.h>
 #include <stdio.h>
@@ -183,6 +186,120 @@ LanModbusCodec::Status readSmaU32WithFallback(WiFiClient& client,
         }
     }
     return st;
+}
+
+constexpr uint8_t SUNSPEC_UNITS[2] = {LanSpeedwireCodec::SUNSPEC_UNIT_ID_ALT,
+                                      LanSpeedwireCodec::SUNSPEC_UNIT_ID};
+
+// Reads SunSpec Common Model strings (best effort): "<Mn> <Md>", version, serial.
+__attribute__((noinline)) void readSunSpecIdentity(WiFiClient& client,
+                                                   uint8_t unitId,
+                                                   uint16_t readTimeoutMs,
+                                                   uint16_t* txIdCounter,
+                                                   LanConfig::DiscoveredDevice* out) {
+    using namespace LanSpeedwireCodec;
+    uint16_t regs[LanModbusCodec::MAX_BATCH_REGS] = {0u};
+    uint8_t exCode = 0u;
+    const auto read = [&](uint16_t addr, uint16_t count) {
+        return readRegisters(client, txIdCounter, unitId, LanModbusCodec::FC_READ_HOLDING,
+                             addr, count, readTimeoutMs, regs, &exCode) ==
+               LanModbusCodec::Status::Ok;
+    };
+
+    if (!read(SUNSPEC_REG_COMMON_ID, 1u) || regs[0] != SUNSPEC_COMMON_MODEL_ID) {
+        return;
+    }
+    if (!read(SUNSPEC_REG_MANUFACTURER, 2u * SUNSPEC_NAME_REGS)) {
+        return;
+    }
+    char vendor[17];
+    char model[33];
+    decodeSunSpecString(regs, SUNSPEC_NAME_REGS, vendor, sizeof(vendor));
+    decodeSunSpecString(regs + SUNSPEC_NAME_REGS, SUNSPEC_NAME_REGS, model, sizeof(model));
+    snprintf(out->model_name, sizeof(out->model_name), "%s%s%s", vendor,
+             (vendor[0] != '\0' && model[0] != '\0') ? " " : "", model);
+
+    if (!read(SUNSPEC_REG_VERSION, SUNSPEC_VERSION_REGS + SUNSPEC_NAME_REGS)) {
+        return;
+    }
+    decodeSunSpecString(regs, SUNSPEC_VERSION_REGS, out->fw_version, sizeof(out->fw_version));
+    decodeSunSpecString(regs + SUNSPEC_VERSION_REGS, SUNSPEC_NAME_REGS, out->serial,
+                        sizeof(out->serial));
+}
+
+// Tries each unit ID for the "SunS" marker, reconnecting after a timeout or close.
+// On a match, sets out->unit_id and (for non-SMA hosts) the identity strings.
+bool findSunSpec(WiFiClient& client,
+                 uint32_t targetIp,
+                 uint16_t port,
+                 uint32_t localIp,
+                 uint32_t subnetMask,
+                 uint16_t connectTimeoutMs,
+                 uint16_t readTimeoutMs,
+                 const uint8_t* units,
+                 uint8_t unitCount,
+                 uint16_t* txIdCounter,
+                 LanConfig::DiscoveredDevice* out) {
+    for (uint8_t i = 0u; i < unitCount; ++i) {
+        const char* err = nullptr;
+        if (!client.connected() &&
+            !connectTarget(client, targetIp, port, localIp, subnetMask, connectTimeoutMs, &err)) {
+            return false;
+        }
+        uint16_t words[2] = {0u, 0u};
+        uint8_t exCode = 0u;
+        const LanModbusCodec::Status st = readRegisters(client,
+                                                        txIdCounter,
+                                                        units[i],
+                                                        LanModbusCodec::FC_READ_HOLDING,
+                                                        LanSpeedwireCodec::SUNSPEC_REG_MAGIC,
+                                                        2u,
+                                                        readTimeoutMs,
+                                                        words,
+                                                        &exCode);
+        if (st == LanModbusCodec::Status::Ok &&
+            LanSpeedwireCodec::isSunSpecMagic(words[0], words[1])) {
+            out->unit_id = units[i];
+            if (unitCount > 1u) {
+                readSunSpecIdentity(client, units[i], readTimeoutMs, txIdCounter, out);
+            }
+            return true;
+        }
+        if (st != LanModbusCodec::Status::Ok && st != LanModbusCodec::Status::Exception) {
+            client.stop();
+        }
+    }
+    return false;
+}
+
+void markSunSpec(LanConfig::DiscoveredDevice* out) {
+    strlcpy(out->proto, "sunspec", sizeof(out->proto));
+    out->modbus = true;
+    out->has_sunspec = true;
+    out->sunspec = true;
+}
+
+struct ArpLookupCall {
+    struct tcpip_api_call_data base;  // must be first
+    ip4_addr_t ip;
+    bool found;
+};
+
+err_t arpLookupInTcpipThread(struct tcpip_api_call_data* data) {
+    ArpLookupCall* call = reinterpret_cast<ArpLookupCall*>(data);
+    struct eth_addr* mac = nullptr;
+    const ip4_addr_t* entryIp = nullptr;
+    call->found = netif_default != nullptr &&
+                  etharp_find_addr(netif_default, &call->ip, &mac, &entryIp) >= 0;
+    return ERR_OK;
+}
+
+// True iff the host answered ARP recently, i.e. it exists but dropped our SYN.
+bool isArpResolved(uint32_t targetIp) {
+    ArpLookupCall call;
+    memset(&call, 0, sizeof(call));
+    call.ip.addr = htonl(targetIp);
+    return tcpip_api_call(arpLookupInTcpipThread, &call.base) == ERR_OK && call.found;
 }
 
 bool containsIp(const uint32_t* list, uint8_t count, uint32_t ip) {
@@ -677,37 +794,25 @@ bool probeModbusDevice(uint32_t targetIp,
         }
     }
 
-    // If Unit 3 caused a timeout/close on a non-SMA device, reconnect cleanly for SunSpec
+    // Drop the connection if Unit 3 caused a timeout/close; findSunSpec reconnects
     if (!socketHealthy) {
         client.stop();
-        socketHealthy = connectTarget(client,
-                                      targetIp,
-                                      LanConfig::DEFAULT_PORT,
-                                      localIp,
-                                      subnetMask,
-                                      connectTimeoutMs,
-                                      &err);
     }
 
-    // Probe SunSpec Unit 126: reg 40000..40001 == "SunS"
-    bool isSunSpec = false;
-    if (socketHealthy) {
-        uint16_t sunWords[2] = {0u, 0u};
-        uint8_t exCode = 0u;
-        st = readRegisters(client,
-                           txIdCounter,
-                           LanSpeedwireCodec::SUNSPEC_UNIT_ID,
-                           LanModbusCodec::FC_READ_HOLDING,
-                           LanSpeedwireCodec::SUNSPEC_REG_MAGIC,
-                           2u,
-                           readTimeoutMs,
-                           sunWords,
-                           &exCode);
-        if (st == LanModbusCodec::Status::Ok &&
-            LanSpeedwireCodec::isSunSpecMagic(sunWords[0], sunWords[1])) {
-            isSunSpec = true;
-        }
-    }
+    // SMA serves SunSpec on Unit 126; other vendors (SolarEdge, Fronius) on Unit 1
+    static const uint8_t kSmaUnits[] = {LanSpeedwireCodec::SUNSPEC_UNIT_ID};
+    const bool smaHost = isSma || fromSpeedwire;
+    const bool isSunSpec = findSunSpec(client,
+                                       targetIp,
+                                       LanConfig::DEFAULT_PORT,
+                                       localIp,
+                                       subnetMask,
+                                       connectTimeoutMs,
+                                       readTimeoutMs,
+                                       smaHost ? kSmaUnits : SUNSPEC_UNITS,
+                                       smaHost ? 1u : 2u,
+                                       txIdCounter,
+                                       out);
 
     client.stop();
 
@@ -718,16 +823,44 @@ bool probeModbusDevice(uint32_t targetIp,
         out->has_sunspec = true;
         out->sunspec = isSunSpec;
     } else if (isSunSpec) {
-        strlcpy(out->proto, "sunspec", sizeof(out->proto));
-        out->unit_id = LanSpeedwireCodec::SUNSPEC_UNIT_ID;
-        out->has_sunspec = true;
-        out->sunspec = true;
+        markSunSpec(out);
     } else {
         strlcpy(out->proto, "modbus_tcp", sizeof(out->proto));
         out->unit_id = 0u;
         out->has_sunspec = false;
     }
     return true;
+}
+
+bool probeSunSpecAltPort(uint32_t targetIp,
+                         uint32_t localIp,
+                         uint32_t subnetMask,
+                         uint16_t* txIdCounter,
+                         LanConfig::DiscoveredDevice* out) {
+    if (!out || !txIdCounter) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->ip = targetIp;
+    out->port = LanSpeedwireCodec::SUNSPEC_ALT_PORT;
+
+    WiFiClient client;
+    const bool found = findSunSpec(client,
+                                   targetIp,
+                                   LanSpeedwireCodec::SUNSPEC_ALT_PORT,
+                                   localIp,
+                                   subnetMask,
+                                   ALT_PORT_CONNECT_TIMEOUT_MS,
+                                   ALT_PORT_READ_TIMEOUT_MS,
+                                   SUNSPEC_UNITS,
+                                   2u,
+                                   txIdCounter,
+                                   out);
+    client.stop();
+    if (found) {
+        markSunSpec(out);
+    }
+    return found;
 }
 
 bool probeHttpDevice(uint32_t targetIp,
@@ -1010,6 +1143,23 @@ uint8_t runScan(bool deep,
                                                          &modDev,
                                                          &connErr);
                     if (modOk) {
+                        if (foundCount >= maxDevices) {
+                            if (outTruncated) {
+                                *outTruncated = true;
+                            }
+                            break;
+                        }
+                        outDevices[foundCount++] = modDev;
+                    }
+
+                    // Tier 2b: alive host without port 502 -> SolarEdge SunSpec on :1502
+                    if (shouldProbeSunSpecAltPort(
+                            scope,
+                            modOk,
+                            connErr,
+                            !modOk && connErr && strcmp(connErr, "tcp_timeout") == 0 &&
+                                isArpResolved(cand)) &&
+                        probeSunSpecAltPort(cand, localIp, subnetMask, txIdCounter, &modDev)) {
                         if (foundCount >= maxDevices) {
                             if (outTruncated) {
                                 *outTruncated = true;

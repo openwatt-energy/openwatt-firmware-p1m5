@@ -18,6 +18,8 @@ static constexpr uint16_t TIER3_FAST_READ_TIMEOUT_MS = 1200u;
 static constexpr uint16_t TIER3_DEEP_CONNECT_TIMEOUT_MS = 200u;
 static constexpr uint16_t TIER3_DEEP_ALIVE_CONNECT_MS = 300u;
 static constexpr uint16_t TIER3_DEEP_READ_TIMEOUT_MS = 1200u;
+static constexpr uint16_t ALT_PORT_CONNECT_TIMEOUT_MS = 300u;
+static constexpr uint16_t ALT_PORT_READ_TIMEOUT_MS = 2000u;
 static constexpr uint32_t DEEP_SCAN_MAX_DURATION_MS = 60000u;
 
 enum class ScanScope : uint8_t {
@@ -84,6 +86,22 @@ inline bool shouldProbeHttpAfterModbus(ScanScope scope,
         return !modbusProto || strcmp(modbusProto, "sma") != 0;
     }
     return connErr != nullptr && strcmp(connErr, "tcp_refused") == 0;
+}
+
+// Determines whether a deep scan should try the SolarEdge SunSpec port (1502)
+// after port 502 failed. Limited to hosts proven alive (502 refused, or 502
+// silently dropped but ARP resolved) so absent IPs cost no extra scan time.
+inline bool shouldProbeSunSpecAltPort(ScanScope scope,
+                                      bool modbusOk,
+                                      const char* connErr,
+                                      bool arpResolved) {
+    if (scope == ScanScope::Http || modbusOk || connErr == nullptr) {
+        return false;
+    }
+    if (strcmp(connErr, "tcp_refused") == 0) {
+        return true;
+    }
+    return strcmp(connErr, "tcp_timeout") == 0 && arpResolved;
 }
 
 // Non-blocking TCP connect state machine shared by ESP32 lwIP and native tests.

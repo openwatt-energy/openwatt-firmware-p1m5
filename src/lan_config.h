@@ -115,7 +115,7 @@ struct ParseResult {
 struct DiscoveredDevice {
     uint32_t ip;
     uint16_t port;
-    uint8_t unit_id;      // 3 (SMA), 126 (SunSpec), or 0 (omitted)
+    uint8_t unit_id;      // 3 (SMA), 1 or 126 (SunSpec), or 0 (omitted)
     bool modbus;
     bool http;
     bool has_model_id;

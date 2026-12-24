@@ -105,7 +105,8 @@ The firmware tracks the number of reboots in NVS. This counter is:
 
 ## Firmware Version
 
-- OpenWatt: `v1.0.47-ow`
-- SolisEco: `v1.0.47-soliseco`
+- OpenWatt: `v1.1.0-esp32-ow`, `v1.1.0-esp32s3-ow`
+- SolisEco: `v1.1.0-esp32-soliseco`, `v1.1.0-esp32s3-soliseco`
 
-The version suffix is automatically appended based on the customer config.
+The chip and the variant are appended automatically, based on the board and the
+customer config. Versions up to v1.1.0-rc6 have no chip and are all ESP32.

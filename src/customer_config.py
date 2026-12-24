@@ -40,7 +40,7 @@ def json_to_c_value(value, value_type=None):
     return None
 
 
-def generate_header(config, customer_name):
+def generate_header(config, customer_name, chip="esp32"):
     """Generate C header from customer config."""
 
     version_suffix = config.get("version_suffix", customer_name)
@@ -63,6 +63,18 @@ def generate_header(config, customer_name):
         "",
         "// MQTT Configuration",
     ]
+
+    mdns = config.get("mdns", {})
+    if mdns.get("service") and mdns.get("instance"):
+        lines.extend([
+            "",
+            "// Optional DNS-SD service advertisement",
+            f'#define MDNS_SERVICE_NAME {json_to_c_value(mdns["service"])}',
+            f'#define MDNS_INSTANCE_NAME {json_to_c_value(mdns["instance"])}',
+        ])
+
+    if mdns.get("hostname"):
+        lines.append(f'#define MDNS_LAN_HOSTNAME {json_to_c_value(mdns["hostname"])}')
 
     mqtt = config.get("mqtt", {})
     lines.extend([
@@ -98,14 +110,14 @@ def generate_header(config, customer_name):
         f'#define THEME_TEXT "{theme.get("text", "#111827")}"',
         f'#define THEME_ACCENT "{theme.get("accent", "#2563eb")}"',
         "",
-        "// Firmware version suffix",
-        f'#define FIRMWARE_VERSION_SUFFIX "-{version_suffix}"',
+        "// Firmware version suffix: -<chip>-<variant>",
+        f'#define FIRMWARE_VERSION_SUFFIX "-{chip}-{version_suffix}"',
     ])
 
     return '\n'.join(lines)
 
 
-def generate_from_json(config_path):
+def generate_from_json(config_path, chip="esp32"):
     """Load a customer JSON and write src/customer_config.h."""
     config_path = Path(config_path)
     if not config_path.exists():
@@ -116,7 +128,7 @@ def generate_from_json(config_path):
         config = json.load(f)
 
     customer_name = config.get('customer', 'unknown')
-    header_content = generate_header(config, customer_name)
+    header_content = generate_header(config, customer_name, chip)
 
     output_path = config_path.parent.parent / 'customer_config.h'
     with open(output_path, 'w') as f:
@@ -140,9 +152,12 @@ try:
     pio_env = env.get("PIOENV", "")
     if pio_env and pio_env != "test":
         project_dir = Path(env.get("PROJECT_DIR", "."))
-        config_path = project_dir / "src" / "customers" / f"{pio_env}.json"
+        # Environments are <customer> (ESP32) or <customer>-<chip>
+        chip = env.BoardConfig().get("build.mcu", "esp32")
+        customer = pio_env.removesuffix(f"-{chip}")
+        config_path = project_dir / "src" / "customers" / f"{customer}.json"
         if config_path.exists():
-            generate_from_json(config_path)
+            generate_from_json(config_path, chip)
 except Exception:
     pass
 

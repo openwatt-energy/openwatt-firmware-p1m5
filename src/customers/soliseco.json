@@ -3,6 +3,11 @@
   "display_name": "SolisEco",
   "fingerprint_default": "",
   "ap_ssid_prefix": "SolisEco",
+  "mdns": {
+    "service": "solisecoreader",
+    "instance": "SolisecoReader",
+    "hostname": "SolisecoReader"
+  },
   "salt_string": "CHANGE_ME_SALT",
   "mqtt": {
     "broker_host": "mqtt.openwatt.eu",

@@ -84,7 +84,8 @@ uint8_t discoverMdnsHttpIps(uint32_t localIp,
                             uint8_t maxIps,
                             const volatile bool* abortFlag);
 
-// Probes a single host on port 502 (SMA Unit 3 + SunSpec Unit 126).
+// Probes a single host on port 502 (SMA Unit 3, then SunSpec Unit 126 for SMA or
+// Units 1 and 126 otherwise).
 // Always calls client.stop() before returning.
 bool probeModbusDevice(uint32_t targetIp,
                        uint32_t localIp,
@@ -95,6 +96,14 @@ bool probeModbusDevice(uint32_t targetIp,
                        uint16_t* txIdCounter,
                        LanConfig::DiscoveredDevice* out,
                        const char** outConnErr = nullptr);
+
+// Probes a known-alive host on SolarEdge's Modbus TCP port 1502 (SunSpec Units 1
+// and 126). Returns true only when the SunSpec "SunS" marker is found.
+bool probeSunSpecAltPort(uint32_t targetIp,
+                         uint32_t localIp,
+                         uint32_t subnetMask,
+                         uint16_t* txIdCounter,
+                         LanConfig::DiscoveredDevice* out);
 
 // Probes a single host on port 80 for allowlisted HTTP energy devices:
 // Tesla Wall Connector Gen 3 (/api/1/version), SolisEco (/readings),

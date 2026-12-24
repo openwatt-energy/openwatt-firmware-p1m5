@@ -1,11 +1,16 @@
 #include "web_api.h"
 #include "config.h"
+#include "net_link.h"
 #include "wifi_manager.h"
 #include "serial_console.h"
 #include "web_ui.h"
 #include "ota_client.h"
 #include "generated/templates.h"
+#include <ESPmDNS.h>
 #include <nvs.h>
+#if CONFIG_IDF_TARGET_ESP32S3
+#include <soc/rtc_cntl_reg.h>
+#endif
 
 #if ENABLE_MQTT
 #include "mqtt_client.h"
@@ -17,6 +22,12 @@
 
 #define DEFAULT_MQTT_PORT 1883
 #define NVS_NAMESPACE "openwatt"
+
+namespace {
+constexpr char HOMEWIZARD_TYPE[] = "HWE-P1";
+constexpr char HOMEWIZARD_NAME[] = "P1 Meter";
+constexpr char HOMEWIZARD_API_VERSION[] = "v1";
+}
 
 static String getNvsString(const char* key) {
   nvs_handle_t h;
@@ -59,6 +70,53 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   WebAPI::deviceId = devId;
   WebAPI::serialNumber = serial;
 
+#if defined(MDNS_SERVICE_NAME) && defined(MDNS_INSTANCE_NAME)
+  // Add a DNS-SD service without changing the existing hostname or services.
+  // The instance name is for discovery/display, not a second .local hostname.
+  if (MDNS.addService(MDNS_SERVICE_NAME, "tcp", 80)) {
+    const String serviceType = String("_") + MDNS_SERVICE_NAME;
+    if (mdns_service_instance_name_set(serviceType.c_str(), "_tcp", MDNS_INSTANCE_NAME) != ESP_OK) {
+      SerialConsole::println("[mDNS] Could not set the discovery instance name");
+    }
+    MDNS.addServiceTxt(MDNS_SERVICE_NAME, "tcp", "serial", serial.c_str());
+    SerialConsole::println("[mDNS] Advertising " + String(MDNS_INSTANCE_NAME) +
+                           " as _" + String(MDNS_SERVICE_NAME) + "._tcp on port 80");
+  } else {
+    SerialConsole::println("[mDNS] Could not register the discovery service");
+  }
+#endif
+
+  // HomeWizard P1 local API discovery. The existing serial hostname and other
+  // mDNS services are left unchanged; the SRV record points clients to port 80.
+  String homeWizardSerial = WiFi.macAddress();
+  homeWizardSerial.replace(":", "");
+  homeWizardSerial.toLowerCase();
+
+  if (MDNS.addService("hwenergy", "tcp", 80)) {
+    MDNS.addServiceTxt("hwenergy", "tcp", "api_enabled", "1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "path", "/api/v1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "serial", homeWizardSerial.c_str());
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_name", HOMEWIZARD_NAME);
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_type", HOMEWIZARD_TYPE);
+  } else {
+    SerialConsole::println("[HomeWizard] Could not register the mDNS service");
+  }
+
+  server.on("/api", HTTP_GET, [homeWizardSerial](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["product_type"] = HOMEWIZARD_TYPE;
+    doc["product_name"] = HOMEWIZARD_NAME;
+    doc["serial"] = homeWizardSerial;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["api_version"] = HOMEWIZARD_API_VERSION;
+    String response;
+    serializeJson(doc, response);
+    request->send(200, "application/json", response);
+  }).setFilter([](AsyncWebServerRequest *request) {
+    // ESPAsyncWebServer also matches subpaths; keep the other API routes.
+    return request->url() == "/api";
+  });
+
   // GET /api/config
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){
     JsonDocument doc;
@@ -66,8 +124,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     // Read values (keys should exist from initialization, so no errors)
     doc["email"] = getNvsString("email");
 
-    if (WiFiManager::isConnected()) {
-      doc["dongle_ip"] = WiFiManager::getIP();
+    if (NetLink::isUp()) {
+      doc["dongle_ip"] = NetLink::localIP().toString();
     } else {
       doc["dongle_ip"] = WiFiManager::getAPIP();
     }
@@ -103,6 +161,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     JsonDocument doc;
 
     doc["wifi_connected"] = WiFiManager::isConnected();
+    doc["ethernet_connected"] = NetLink::ethernetUp();
+    doc["network"] = NetLink::activeName();
     doc["meter_connected"] = P1Reader::isConnected();
     #if ENABLE_MQTT
     doc["cloud_connected"] = MQTTClient::isConnected();
@@ -287,42 +347,64 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     }
   });
 
-  // PATCH /api/config/wifi - body can arrive in chunks, so accumulate then parse once
-  static String wifiPatchBody;
-  server.on("/api/config/wifi", HTTP_PATCH, [](AsyncWebServerRequest *request){}, NULL,
-    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total){
-      if (index == 0) wifiPatchBody = "";
-      if (data && len) wifiPatchBody.concat((const char*)data, len);
-      if (index + len < total) return;  // more chunks to come
-
+  server.on("/api/config/wifi", HTTP_PATCH, [](AsyncWebServerRequest *request) {
+      if (!request->_tempObject) {
+        request->send(400, "application/json", "{\"error\":\"Invalid Wi-Fi settings\"}");
+        return;
+      }
       JsonDocument doc;
-      DeserializationError error = deserializeJson(doc, wifiPatchBody);
-      if (error || !doc["wifi"].is<JsonObject>()) {
-        request->send(400, "application/json", "{\"error\":\"Invalid request\"}");
+      const auto error = deserializeJson(doc, static_cast<const char*>(request->_tempObject),
+                                         request->contentLength());
+      const auto ssid = doc["wifi"]["ssid"].as<JsonString>();
+      const auto password = doc["wifi"]["password"].as<JsonString>();
+      if (error || ssid.size() == 0 || ssid.size() > 32 || password.size() > 64 ||
+          strlen(ssid.c_str()) != ssid.size() ||
+          (!password.isNull() && strlen(password.c_str()) != password.size())) {
+        request->send(400, "application/json", "{\"error\":\"Invalid Wi-Fi settings\"}");
         return;
       }
-      JsonObject wifi = doc["wifi"];
-      char ssidBuf[64];
-      char pwdBuf[64];
-      const char* sp = wifi["ssid"].as<const char*>();
-      const char* pp = wifi["password"].as<const char*>();
-      if (sp) { strncpy(ssidBuf, sp, sizeof(ssidBuf) - 1); ssidBuf[sizeof(ssidBuf) - 1] = '\0'; } else { ssidBuf[0] = '\0'; }
-      if (pp) { strncpy(pwdBuf, pp, sizeof(pwdBuf) - 1); pwdBuf[sizeof(pwdBuf) - 1] = '\0'; } else { pwdBuf[0] = '\0'; }
-      String ssidCopy(ssidBuf);
-      String pwdCopy(pwdBuf);
-      SerialConsole::println("Saving WiFi credentials:");
-      SerialConsole::println("  SSID: " + ssidCopy);
-      if (ssidCopy.length() == 0) {
-        request->send(400, "application/json", "{\"error\":\"SSID cannot be empty\"}");
+      const uint32_t id = WiFiManager::startSetup(ssid.c_str(), password.isNull() ? "" : password.c_str());
+      if (!id) {
+        request->send(409, "application/json", "{\"error\":\"A Wi-Fi connection attempt is already in progress\"}");
         return;
       }
-      WiFiManager::saveCredentials(*WebAPI::prefs, ssidBuf, pwdBuf);
-      request->send(200, "application/json", "{\"status\":\"ok\",\"message\":\"WiFi credentials saved, device will restart\"}");
-      delay(2000);
-      SerialConsole::println("Restarting...");
-      ESP.restart();
+      JsonDocument reply;
+      reply["status"] = "ok";
+      reply["attempt"] = id;
+      String json;
+      serializeJson(reply, json);
+      request->send(200, "application/json", json);
+    }, nullptr,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      if (!total || total > 640 || index > total || len > total - index) return;
+      if (index == 0) request->_tempObject = malloc(total);
+      if (request->_tempObject) memcpy(static_cast<char*>(request->_tempObject) + index, data, len);
     }
   );
+
+  server.on("/api/wifi-setup-status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    const auto setup = WiFiManager::setupStatus();
+    JsonDocument doc;
+    doc["attempt"] = setup.id;
+    switch (setup.state) {
+      case WiFiSetupState::Idle: doc["status"] = "idle"; break;
+      case WiFiSetupState::Queued:
+      case WiFiSetupState::Disconnecting:
+      case WiFiSetupState::Connecting: doc["status"] = "connecting"; break;
+      case WiFiSetupState::Failed: doc["status"] = "failed"; break;
+      case WiFiSetupState::Success:
+        doc["status"] = "success";
+        // WiFi turns off again while Ethernet works, so point at Ethernet then.
+        doc["ip"] = (NetLink::ethernetUp() ? NetLink::localIP() : IPAddress(setup.ip)).toString();
+        doc["redirect_delay_ms"] = setup.redirectDelayMs();
+        break;
+    }
+    String json;
+    serializeJson(doc, json);
+    auto* response = request->beginResponse(200, "application/json", json);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+  });
 
   // PATCH /api/config/creos_key
   server.on("/api/config/creos_key", HTTP_PATCH, [](AsyncWebServerRequest *request){}, NULL,
@@ -377,6 +459,10 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // GET /api/wifiscan - Simple and reliable WiFi scan
   server.on("/api/wifiscan", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (WiFiManager::setupStatus().pending()) {
+      request->send(409, "application/json", "{\"error\":\"Wi-Fi setup is in progress\"}");
+      return;
+    }
     JsonDocument doc;
     JsonArray networks = doc["networks"].to<JsonArray>();
 
@@ -475,6 +561,10 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
 
   // PATCH /api/system/clear-wifi - clear WiFi credentials and stop reconnecting
   server.on("/api/system/clear-wifi", HTTP_PATCH, [](AsyncWebServerRequest *request){
+    if (WiFiManager::setupStatus().pending()) {
+      request->send(409, "application/json", "{\"error\":\"Wi-Fi setup is in progress\"}");
+      return;
+    }
     Preferences prefs;
     prefs.begin("openwatt", false);
     prefs.remove("wifi_ssid");
@@ -488,13 +578,19 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   server.on("/api/system/bootloader", HTTP_PATCH, [](AsyncWebServerRequest *request){
     request->send(200, "application/json", "{\"status\":\"entering_bootloader\",\"message\":\"GPIO0 low + reset. Run esptool within a few seconds.\"}");
     delay(500);
+#if CONFIG_IDF_TARGET_ESP32S3
+    // The S3 has a register for this; GPIO0 is not held low across a restart.
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+#else
     const int bootPin = 0;  // GPIO0 = BOOT on most ESP32 boards
     pinMode(bootPin, OUTPUT);
     digitalWrite(bootPin, LOW);
     delay(200);
+#endif
     ESP.restart();
   });
 
+  #if ENABLE_OTA
   // POST /api/system/ota-pull - download and flash from URL. Query: url= (e.g. ?url=http://192.0.2.1:28214/firmware.bin)
   server.on("/api/system/ota-pull", HTTP_POST, [](AsyncWebServerRequest *request){
     String url = request->hasParam("url", true) ? request->getParam("url", true)->value() : "";
@@ -503,8 +599,9 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
       return;
     }
     request->send(202, "application/json", "{\"status\":\"downloading\",\"url\":\"" + url + "\"}");
-    OTAClient::downloadAndApplyFromURL(url);
+    OTAUpdate::requestPull(url);
   });
+  #endif
 
   // PATCH /api/system/check-update
   #if ENABLE_OTA
@@ -515,8 +612,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
     serializeJson(doc, response);
     request->send(200, "application/json", response);
 
-    // Trigger OTA check (non-blocking, will reboot if update found)
-    OTAUpdate::checkUpdate();
+    // Runs from the main loop; reboots if an update is found
+    OTAUpdate::requestCheck();
   });
   #else
   server.on("/api/system/check-update", HTTP_PATCH, [](AsyncWebServerRequest *request){
@@ -552,7 +649,7 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   });
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+    if ((WiFi.getMode() & WIFI_AP) && request->client()->localIP() == WiFi.softAPIP()) {
       request->redirect("/settings");
       return;
     }

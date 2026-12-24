@@ -4,6 +4,7 @@
 
 #include <WiFi.h>
 #include <WiFiClient.h>
+#include "net_link.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -215,10 +216,10 @@ bool enqueueMqtt(const String& topic, const char* payload, size_t payloadLen) {
     return true;
 }
 
-void getWifiLocalNet(uint32_t* outIp, uint32_t* outMask) {
-    if (WiFi.status() == WL_CONNECTED) {
-        *outIp = LanDiscovery::ipToHostOrder(WiFi.localIP());
-        *outMask = LanDiscovery::ipToHostOrder(WiFi.subnetMask());
+void getLocalNet(uint32_t* outIp, uint32_t* outMask) {
+    if (NetLink::isUp()) {
+        *outIp = LanDiscovery::ipToHostOrder(NetLink::localIP());
+        *outMask = LanDiscovery::ipToHostOrder(NetLink::subnetMask());
     } else {
         *outIp = 0u;
         *outMask = 0u;
@@ -843,7 +844,7 @@ __attribute__((noinline)) void pollSingleDevice(uint8_t slot,
                                                 uint32_t expectedGen,
                                                 const LanConfig::DeviceConfig& dev) {
     uint32_t localIp = 0u, subnetMask = 0u;
-    getWifiLocalNet(&localIp, &subnetMask);
+    getLocalNet(&localIp, &subnetMask);
 
     if (dev.proto == LanConfig::Proto::HttpJson) {
         pollHttpDevice(slot, expectedGen, dev, localIp, subnetMask);
@@ -871,7 +872,7 @@ __attribute__((noinline)) void executePendingScan() {
     snprintf(reqId, sizeof(reqId), "%s", g_pendingScanReqId);
     xSemaphoreGive(g_mutex);
 
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!NetLink::isUp()) {
         enqueueDiscoveredStatus(reqId, "wifi_disconnected", 0u);
         finishScanState(false, false, 0u);
         return;
@@ -885,7 +886,7 @@ __attribute__((noinline)) void executePendingScan() {
     }
 
     uint32_t localIp = 0u, subnetMask = 0u;
-    getWifiLocalNet(&localIp, &subnetMask);
+    getLocalNet(&localIp, &subnetMask);
 
     bool truncated = false;
     uint32_t durationMs = 0u;
@@ -1023,7 +1024,7 @@ bool LanGateway::handleCommand(const char* cmd,
             }
         }
 
-        if (WiFi.status() != WL_CONNECTED) {
+        if (!NetLink::isUp()) {
             enqueueDiscoveredStatus(reqId, "wifi_disconnected", 0u);
             return true;
         }
@@ -1083,7 +1084,7 @@ bool LanGateway::handleCommand(const char* cmd,
         }
 
         uint32_t localIp = 0u, subnetMask = 0u;
-        getWifiLocalNet(&localIp, &subnetMask);
+        getLocalNet(&localIp, &subnetMask);
 
         const LanConfig::ParseResult res = LanConfig::parseUpsertLanDevice(
             rawPayload.c_str(), rawPayload.length(), localIp, subnetMask, parsed);
@@ -1178,7 +1179,7 @@ bool LanGateway::handleCommand(const char* cmd,
         }
 
         uint32_t localIp = 0u, subnetMask = 0u;
-        getWifiLocalNet(&localIp, &subnetMask);
+        getLocalNet(&localIp, &subnetMask);
 
         const LanConfig::ParseResult res = LanConfig::parseSetLanDevices(
             rawPayload.c_str(), rawPayload.length(), localIp, subnetMask, parsed);
@@ -1276,7 +1277,7 @@ void LanGateway::runTaskLoop() {
             continue;
         }
 
-        if (WiFi.status() != WL_CONNECTED) {
+        if (!NetLink::isUp()) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
@@ -1288,7 +1289,7 @@ void LanGateway::runTaskLoop() {
         }
 
         for (uint8_t slot = 0u; slot < LanConfig::MAX_DEVICES; ++slot) {
-            if (isScanPending() || isPausedForOta() || WiFi.status() != WL_CONNECTED) {
+            if (isScanPending() || isPausedForOta() || !NetLink::isUp()) {
                 break;
             }
 

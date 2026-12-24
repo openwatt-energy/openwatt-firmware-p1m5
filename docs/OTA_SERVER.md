@@ -81,13 +81,15 @@ Version comparison should be **numeric per segment**, not lexicographic
 
 ## Firmware naming
 
-Binaries are named `p1m5_<version>-<variant>.bin`:
+Binaries are named `p1m5_<version>-<chip>-<variant>.bin`:
 
-- `<version>` — e.g. `v1.0.47`
+- `<version>` — e.g. `v1.1.0-rc7`
+- `<chip>` — `esp32` or `esp32s3`; absent up to v1.1.0-rc6, where it means `esp32`
 - `<variant>` — `ow` (OpenWatt) or `soliseco` (SolisEco)
 
-The `-<variant>` suffix is part of `xenn-version` (e.g. `v1.0.47-ow`), so the
-server must match the variant as well as the version, or it may downgrade a
+The `-<chip>-<variant>` suffix is part of `xenn-version` (e.g.
+`v1.1.0-rc7-esp32-ow`), so the server must match the chip and the variant as well
+as the version. Otherwise it may offer an image for another chip, or move a
 SolisEco device onto the OpenWatt build.
 
 Example public URLs (current Supabase storage):
