@@ -64,6 +64,15 @@ def generate_header(config, customer_name):
         "// MQTT Configuration",
     ]
 
+    mdns = config.get("mdns", {})
+    if mdns.get("service") and mdns.get("instance"):
+        lines.extend([
+            "",
+            "// Optional DNS-SD service advertisement",
+            f'#define MDNS_SERVICE_NAME {json_to_c_value(mdns["service"])}',
+            f'#define MDNS_INSTANCE_NAME {json_to_c_value(mdns["instance"])}',
+        ])
+
     mqtt = config.get("mqtt", {})
     lines.extend([
         "#ifndef MQTT_BROKER_HOST",

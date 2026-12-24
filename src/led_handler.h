@@ -2,7 +2,15 @@
 #define LED_HANDLER_H
 
 #include <Arduino.h>
-#include <FastLED.h>
+
+// Minimal RGB type used by the single-LED driver (no FastLED dependency).
+struct CRGB {
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  constexpr CRGB() : r(0), g(0), b(0) {}
+  constexpr CRGB(uint8_t red, uint8_t green, uint8_t blue) : r(red), g(green), b(blue) {}
+};
 
 // LED color definitions (RGB)
 #define COLOR_RED     CRGB(255, 0, 0)
@@ -59,6 +67,7 @@ private:
   static int blinkPhase;
   static bool blinkState;
 
+  static void show();
   static void updateLED();
   static void applyPattern(CRGB color, BlinkPattern pattern);
 };

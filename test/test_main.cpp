@@ -23,6 +23,8 @@ extern void test_http_discovery_parsers_tesla_soliseco_fronius_and_noise(void);
 extern void test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration(void);
 extern void test_nonblocking_connect_slow_econnrefused_triggers_http_probe(void);
 extern void test_nonblocking_connect_timeout_and_unreachable_skip_http_probe(void);
+extern void test_sunspec_string_decode(void);
+extern void test_sunspec_alt_port_policy(void);
 
 static void runLanGatewayTests(void) {
   RUN_TEST(test_modbus_build_read_fc03_fc04);
@@ -44,6 +46,8 @@ static void runLanGatewayTests(void) {
   RUN_TEST(test_upsert_delete_8_slots_packed_nvs_and_legacy_v1_migration);
   RUN_TEST(test_nonblocking_connect_slow_econnrefused_triggers_http_probe);
   RUN_TEST(test_nonblocking_connect_timeout_and_unreachable_skip_http_probe);
+  RUN_TEST(test_sunspec_string_decode);
+  RUN_TEST(test_sunspec_alt_port_policy);
 }
 
 #ifdef ARDUINO

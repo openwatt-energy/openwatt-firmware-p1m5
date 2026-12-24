@@ -5,6 +5,7 @@
 #include "web_ui.h"
 #include "ota_client.h"
 #include "generated/templates.h"
+#include <ESPmDNS.h>
 #include <nvs.h>
 
 #if ENABLE_MQTT
@@ -17,6 +18,12 @@
 
 #define DEFAULT_MQTT_PORT 1883
 #define NVS_NAMESPACE "openwatt"
+
+namespace {
+constexpr char HOMEWIZARD_TYPE[] = "HWE-P1";
+constexpr char HOMEWIZARD_NAME[] = "P1 Meter";
+constexpr char HOMEWIZARD_API_VERSION[] = "v1";
+}
 
 static String getNvsString(const char* key) {
   nvs_handle_t h;
@@ -58,6 +65,53 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
   WebAPI::prefs = &prefs;
   WebAPI::deviceId = devId;
   WebAPI::serialNumber = serial;
+
+#if defined(MDNS_SERVICE_NAME) && defined(MDNS_INSTANCE_NAME)
+  // Add a DNS-SD service without changing the existing hostname or services.
+  // The instance name is for discovery/display, not a second .local hostname.
+  if (MDNS.addService(MDNS_SERVICE_NAME, "tcp", 80)) {
+    const String serviceType = String("_") + MDNS_SERVICE_NAME;
+    if (mdns_service_instance_name_set(serviceType.c_str(), "_tcp", MDNS_INSTANCE_NAME) != ESP_OK) {
+      SerialConsole::println("[mDNS] Could not set the discovery instance name");
+    }
+    MDNS.addServiceTxt(MDNS_SERVICE_NAME, "tcp", "serial", serial.c_str());
+    SerialConsole::println("[mDNS] Advertising " + String(MDNS_INSTANCE_NAME) +
+                           " as _" + String(MDNS_SERVICE_NAME) + "._tcp on port 80");
+  } else {
+    SerialConsole::println("[mDNS] Could not register the discovery service");
+  }
+#endif
+
+  // HomeWizard P1 local API discovery. The existing serial hostname and other
+  // mDNS services are left unchanged; the SRV record points clients to port 80.
+  String homeWizardSerial = WiFi.macAddress();
+  homeWizardSerial.replace(":", "");
+  homeWizardSerial.toLowerCase();
+
+  if (MDNS.addService("hwenergy", "tcp", 80)) {
+    MDNS.addServiceTxt("hwenergy", "tcp", "api_enabled", "1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "path", "/api/v1");
+    MDNS.addServiceTxt("hwenergy", "tcp", "serial", homeWizardSerial.c_str());
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_name", HOMEWIZARD_NAME);
+    MDNS.addServiceTxt("hwenergy", "tcp", "product_type", HOMEWIZARD_TYPE);
+  } else {
+    SerialConsole::println("[HomeWizard] Could not register the mDNS service");
+  }
+
+  server.on("/api", HTTP_GET, [homeWizardSerial](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["product_type"] = HOMEWIZARD_TYPE;
+    doc["product_name"] = HOMEWIZARD_NAME;
+    doc["serial"] = homeWizardSerial;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["api_version"] = HOMEWIZARD_API_VERSION;
+    String response;
+    serializeJson(doc, response);
+    request->send(200, "application/json", response);
+  }).setFilter([](AsyncWebServerRequest *request) {
+    // ESPAsyncWebServer also matches subpaths; keep the other API routes.
+    return request->url() == "/api";
+  });
 
   // GET /api/config
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){

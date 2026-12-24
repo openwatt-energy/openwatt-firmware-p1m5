@@ -41,6 +41,23 @@ require a connected ESP32 and are not run in Docker/CI.
 
 Built binaries land in `.pio/build/<env>/` on the host.
 
+## Soliseco mDNS discovery
+
+The Soliseco build advertises an additional `_solisecoreader._tcp` service on
+port 80 with the instance name `SolisecoReader`. Clients can browse that
+service to discover the dongle hostname/IP and port. The existing serial
+hostname and other mDNS services are unchanged; `SolisecoReader` is a service
+instance name, not a second `.local` hostname.
+
+## HomeWizard P1 local API
+
+The firmware advertises `_hwenergy._tcp` on port 80 and serves the HomeWizard
+P1 local API v1 discovery document at `GET /api`. Meter measurements remain
+available at `GET /api/v1/data`. This allows HomeWizard-compatible clients,
+including supported Marstek configurations that accept a HomeWizard P1 meter,
+to discover and read the dongle. The existing hostname and other mDNS services
+are unchanged.
+
 ## User Documentation
 
 See **[docs/](docs/)** for user-facing guides:
