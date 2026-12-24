@@ -21,12 +21,12 @@
 #endif
 
 // Firmware version (bump on release: minor = features, patch = fixes)
-#define FIRMWARE_VERSION_BASE "v1.1.0-rc6"
+#define FIRMWARE_VERSION_BASE "v1.1.0-rc7"
 
 #ifdef FIRMWARE_VERSION_SUFFIX
   #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE FIRMWARE_VERSION_SUFFIX
 #else
-  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE "-ow"
+  #define FIRMWARE_VERSION FIRMWARE_VERSION_BASE "-esp32-ow"
 #endif
 
 // Customer settings - use defaults if not using customer config

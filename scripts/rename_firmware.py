@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Post-build script to rename firmware.bin to p1m5_v<VERSION>-<VARIANT>.bin
+Post-build script to rename firmware.bin to p1m5_v<VERSION>-<CHIP>-<VARIANT>.bin
 
 Registered as a PlatformIO extra_script (env.AddPostAction). The variant is
 derived from the build environment name (openwatt -> ow, soliseco -> soliseco,
@@ -10,7 +10,7 @@ creos -> creos).
 import shutil
 from pathlib import Path
 
-VARIANT_BY_ENV = {"openwatt": "ow", "openwatt-s3": "ow-s3", "soliseco": "soliseco", "creos": "creos"}
+VARIANT_BY_CUSTOMER = {"openwatt": "ow", "soliseco": "soliseco", "creos": "creos"}
 
 
 def _read_define(path, name):
@@ -35,9 +35,11 @@ def rename_firmware(target, source, env):
 
     version = (_read_define(project_dir / "src" / "config.h", "FIRMWARE_VERSION_BASE") or "0.0.0").lstrip("v")
     pio_env = env.get("PIOENV", "openwatt")
-    variant = VARIANT_BY_ENV.get(pio_env, pio_env)
+    chip = env.BoardConfig().get("build.mcu", "esp32")
+    customer = pio_env.removesuffix(f"-{chip}")
+    variant = VARIANT_BY_CUSTOMER.get(customer, customer)
 
-    new_name = f"p1m5_v{version}-{variant}.bin"
+    new_name = f"p1m5_v{version}-{chip}-{variant}.bin"
 
     shutil.copy2(src_file, build_dir / new_name)
     shutil.copy2(src_file, project_dir / new_name)

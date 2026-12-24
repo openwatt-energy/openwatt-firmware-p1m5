@@ -14,7 +14,7 @@ jobs:
       - name: Build image
         run: docker build -t openwatt-firmware-p1m5 .
 
-      - name: Compile firmware (openwatt, soliseco & openwatt-s3)
+      - name: Compile firmware (openwatt and soliseco, for ESP32 and ESP32-S3)
         run: |
           docker run --rm -v "$PWD:/workspace" openwatt-firmware-p1m5 sh -c '
             set -e
@@ -22,18 +22,19 @@ jobs:
             pio run -e soliseco
             cp .pio/build/soliseco/bootloader.bin /workspace/bootloader.bin
             cp .pio/build/soliseco/partitions.bin /workspace/partitions.bin
-            pio run -e openwatt-s3
-            cp .pio/build/openwatt-s3/bootloader.bin /workspace/bootloader-s3.bin
-            cp .pio/build/openwatt-s3/partitions.bin /workspace/partitions-s3.bin
+            pio run -e openwatt-esp32s3
+            pio run -e soliseco-esp32s3
+            cp .pio/build/soliseco-esp32s3/bootloader.bin /workspace/bootloader-esp32s3.bin
+            cp .pio/build/soliseco-esp32s3/partitions.bin /workspace/partitions-esp32s3.bin
           '
 
       - name: Verify binaries
         run: |
           set -e
-          for bin in p1m5_v*-ow.bin p1m5_v*-soliseco.bin p1m5_v*-ow-s3.bin; do
+          for bin in p1m5_v*-esp32-ow.bin p1m5_v*-esp32-soliseco.bin p1m5_v*-esp32s3-ow.bin p1m5_v*-esp32s3-soliseco.bin; do
             # App slot size: default_8MB.csv on the S3, default.csv elsewhere.
             case "$bin" in
-              *-s3.bin) MAX_APP_SIZE=3342336 ;;
+              *-esp32s3-*.bin) MAX_APP_SIZE=3342336 ;;
               *) MAX_APP_SIZE=1310720 ;;
             esac
             echo "=== Verifying $bin ==="
@@ -68,10 +69,8 @@ jobs:
         with:
           name: p1m5-firmware
           path: |
-            p1m5_v*-ow.bin
-            p1m5_v*-soliseco.bin
-            p1m5_v*-ow-s3.bin
+            p1m5_v*.bin
             bootloader.bin
             partitions.bin
-            bootloader-s3.bin
-            partitions-s3.bin
+            bootloader-esp32s3.bin
+            partitions-esp32s3.bin

@@ -394,7 +394,8 @@ void WebAPI::setup(AsyncWebServer& server, Preferences& prefs, const String& dev
       case WiFiSetupState::Failed: doc["status"] = "failed"; break;
       case WiFiSetupState::Success:
         doc["status"] = "success";
-        doc["ip"] = IPAddress(setup.ip).toString();
+        // WiFi turns off again while Ethernet works, so point at Ethernet then.
+        doc["ip"] = (NetLink::ethernetUp() ? NetLink::localIP() : IPAddress(setup.ip)).toString();
         doc["redirect_delay_ms"] = setup.redirectDelayMs();
         break;
     }

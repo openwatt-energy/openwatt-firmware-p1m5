@@ -36,7 +36,7 @@ P1 serial settings: **115200 baud, 8N1**.
 ## Ethernet dongle (ESP32-S3)
 
 Newer dongles use an **ESP32-S3** (8 MB flash) with a **W5500** Ethernet
-controller (RJ45). Build with `pio run -e openwatt-s3`; pins are in `src/board.h`.
+controller (RJ45). Build with `pio run -e openwatt-esp32s3`; pins are in `src/board.h`.
 
 | Signal | GPIO | Purpose |
 |--------|------|---------|

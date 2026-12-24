@@ -105,13 +105,21 @@ bool checkSetup(Preferences& prefs, const WiFiSetupStatus& current, wl_status_t 
     setupProgress.state = WiFiSetupState::Disconnecting;
     portEXIT_CRITICAL(&setupLock);
 
-    if (!apEnabled) WiFiManager::enableAP();
+    if (NetLink::ethernetUp()) {
+      // The page is served over Ethernet: try the credentials without opening
+      // the setup access point. WiFi may be off, so bring the station up.
+      if (WiFi.getMode() == WIFI_OFF) {
+        WiFi.mode(WIFI_STA);
+        WiFi.setAutoReconnect(false);
+        configureWiFiCountry();
+      }
+      wifiStarted = true;
+    } else if (!apEnabled) {
+      WiFiManager::enableAP();
+    }
     esp_wifi_scan_stop();
     WiFi.disconnect();
     wifiConnected = false;
-#ifdef MDNS_LAN_HOSTNAME
-    updateLanHostname(0);
-#endif
     connectAttempts = 0;
     setupStartedAt = millis();
     return true;
@@ -429,8 +437,10 @@ bool WiFiManager::superviseFallback(Preferences& prefs) {
   const unsigned long now = millis();
 
   if (NetLink::ethernetUp()) {
-    if (!ethWasUp || WiFi.getMode() == WIFI_OFF) wifiIdleSince = now;
+    const bool settingUp = setupStatus().pending();
+    if (!ethWasUp || settingUp || WiFi.getMode() == WIFI_OFF) wifiIdleSince = now;
     ethWasUp = true;
+    if (settingUp) return false;  // New credentials are being tried
     if (now - wifiIdleSince >= WIFI_IDLE_OFF_MS && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
       SerialConsole::println("Ethernet is stable, turning WiFi off");
       WiFi.mode(WIFI_OFF);
@@ -460,6 +470,9 @@ bool WiFiManager::superviseFallback(Preferences& prefs) {
 // Check WiFi status and handle connection state machine
 // Call this periodically from main loop
 void WiFiManager::checkStatus(Preferences& prefs) {
+#ifdef MDNS_LAN_HOSTNAME
+  updateLanHostname(static_cast<uint32_t>(NetLink::localIP()));
+#endif
 #if BOARD_HAS_ETHERNET
   if (superviseFallback(prefs)) return;
 #endif
@@ -467,9 +480,6 @@ void WiFiManager::checkStatus(Preferences& prefs) {
   unsigned long now = millis();
   const auto provisioning = setupStatus();
   if (checkSetup(prefs, provisioning, status, now)) return;
-#ifdef MDNS_LAN_HOSTNAME
-  updateLanHostname(status == WL_CONNECTED ? static_cast<uint32_t>(WiFi.localIP()) : 0);
-#endif
 
   if (status == WL_CONNECTED) {
     if (!wifiConnected) {
