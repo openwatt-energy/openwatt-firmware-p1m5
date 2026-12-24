@@ -62,6 +62,8 @@ void setup() {
   extern void test_parse_empty_telegram(void);
 
   RUN_TEST(test_parse_valid_telegram);
+  RUN_TEST(test_parse_zero_power_is_present);
+  RUN_TEST(test_parse_13_month_peak);
   RUN_TEST(test_parse_invalid_telegram_no_crc);
   RUN_TEST(test_parse_invalid_telegram_wrong_start);
   RUN_TEST(test_parse_empty_telegram);

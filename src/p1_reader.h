@@ -38,6 +38,12 @@ struct P1Data {
   float powerTotal = 0.0;     // 1-0:61.7.0 - total across all phases
   float avgDemand = 0.0;      // 1-0:1.4.0
 
+  // Set when this telegram carried the value, so a real 0 is not mistaken for
+  // a missing one (some meters split their data over several telegrams).
+  bool hasPowerConsumed = false;
+  bool hasPowerProduced = false;
+  bool hasAvgDemand = false;
+
   // Power import per phase (kW) - ISk5 specific
   float powerImportL1 = 0.0;  // 1-0:21.7.0
   float powerImportL2 = 0.0;  // 1-0:41.7.0
@@ -50,7 +56,7 @@ struct P1Data {
 
   // Demand history
   float maxDemandMonth = 0.0;
-  float maxDemand13M = 0.0;
+  float maxDemand13M = 0.0;   // 0-0:98.1.0 - highest month in the list (kW)
   String maxDemandTimestamp;  // 1-0:1.6.0 timestamp
 
   // Voltage (V) - 3 phases
